@@ -12,7 +12,9 @@
 #include <razorwings/gl.h>
 #include <razorwings/host.h>
 #include <razorwings/widgets.h>
+#include <razorwings/window.h>
 
+#include "core/internal.h"
 #include "gpu/gl.h"
 #include "platform/linux.h"
 
@@ -25,6 +27,7 @@
 #include "viewporter-server.h"
 #include "xdg-decoration-unstable-v1-server.h"
 #include "xdg-shell-server.h"
+#include "xdg-toplevel-icon-v1-server.h"
 
 #include <fcntl.h>
 #include <pthread.h>
@@ -86,7 +89,8 @@ typedef struct surface {
   struct wl_resource *frames[8];
   int frame_count;
   int buffer_scale, dest_w, dest_h, x, y;
-  uint32_t *image; /* what can be seen */
+  uint32_t *image;               /* what can be seen */
+  struct wl_resource *on_screen; /* if it is memory of the GPU: its buffer */
   int w, h;
   int commits;
   struct surface *next;
@@ -97,6 +101,7 @@ typedef struct held { /* a buffer that has not been released */
   struct wl_listener gone;
   uint32_t *copy;
   int size, left;
+  const surface *window; /* whose commits count */
   struct held *next;
 } held;
 
@@ -111,8 +116,19 @@ static struct {
   uint64_t device, modifier;
 } gpu;
 
+/* The newest window. The ones below it wait until it is gone. */
+typedef struct opened {
+  surface *window;
+  struct wl_resource *xdg_surface, *toplevel, *fractional, *decoration;
+} opened;
+
 static struct {
   options o;
+  opened below[4];
+  int below_count;
+  struct wl_resource *parent; /* of the newest toplevel */
+  uint32_t icon;              /* the pixel in the middle of it */
+  int icon_size;
   struct wl_display *display;
   struct wl_client *client;
   struct wl_resource *seat, *pointer, *keyboard, *touch, *xdg_surface, *toplevel, *wm_base, *output;
@@ -120,7 +136,6 @@ static struct {
   surface *surfaces, *window;
   held *held;
   bool gone, freeze_frames;
-  struct wl_resource *on_screen; /* a buffer in the memory of the GPU */
   int pongs, commits, gpu_commits;
   uint32_t serial, acked, sent_configure, serial_of_drag;
   rw_rect geometry;
@@ -230,36 +245,64 @@ static void free_dmabuf(dmabuf *b) {
 }
 
 static void dmabuf_gone(struct wl_resource *r) {
-  if (c.on_screen == r)
-    c.on_screen = NULL;
+  for (surface *s = c.surfaces; s; s = s->next) {
+    if (s->on_screen == r)
+      s->on_screen = NULL;
+  }
   free_dmabuf(wl_resource_get_user_data(r));
 }
 
 /* The buffer that was shown is only free when there is another one. */
+static void take_down(surface *s) {
+  const dmabuf *old = s->on_screen ? wl_resource_get_user_data(s->on_screen) : NULL;
+  uint32_t *now;
+  if (!old || s->on_screen == s->attached_resource)
+    return;
+  now = look_at(&old->m);
+  if (s->w == old->m.w && s->h == old->m.h &&
+      memcmp(now, s->image, (size_t)s->w * (size_t)s->h * 4u) != 0)
+    FAIL("%s: the GPU has painted a buffer while the compositor was using it", c.o.name);
+  free(now);
+  wl_buffer_send_release(s->on_screen);
+  s->on_screen = NULL;
+}
+
 static void commit_dmabuf(surface *s) {
   const dmabuf *b = wl_resource_get_user_data(s->attached_resource);
-  if (c.on_screen && c.on_screen != s->attached_resource) {
-    const dmabuf *old = wl_resource_get_user_data(c.on_screen);
-    uint32_t *now = look_at(&old->m);
-    if (s->w == old->m.w && s->h == old->m.h &&
-        memcmp(now, s->image, (size_t)s->w * (size_t)s->h * 4u) != 0)
-      FAIL("%s: the GPU has painted a buffer while the compositor was using it", c.o.name);
-    free(now);
-    wl_buffer_send_release(c.on_screen);
-  } else {
-    CHECK(!c.on_screen);
+  uint32_t *now;
+  CHECK(!s->on_screen); /* the same one again */
+  s->on_screen = s->attached_resource;
+  now = look_at(&b->m);
+  if (s->image && s->w == b->m.w && s->h == b->m.h) { /* the rest is not looked at */
+    int missed = 0;
+    for (int i = 0; i < s->w * s->h; ++i) {
+      bool told = now[i] == s->image[i];
+      for (int k = 0; k < s->damage_count && !told; ++k)
+        told = rw_contains(s->damage[k], i % s->w, i / s->w);
+      missed += !told;
+    }
+    if (missed)
+      FAIL("%s: %d pixels have changed without damage", c.o.name, missed);
   }
-  c.on_screen = s->attached_resource;
   free(s->image);
-  s->image = look_at(&b->m);
+  s->image = now;
   s->w = b->m.w;
   s->h = b->m.h;
   ++c.gpu_commits;
 }
 
+static bool is_window(const surface *s) {
+  bool below = false;
+  for (int i = 0; i < c.below_count; ++i)
+    below = below || c.below[i].window == s;
+  return below || s == c.window;
+}
+
 static void commit(surface *s) {
   ++s->commits;
   ++c.commits;
+  if (s->has_attached)
+    take_down(s);
   if (s->has_attached && s->attached) {
     int w = wl_shm_buffer_get_width(s->attached), h = wl_shm_buffer_get_height(s->attached);
     const uint32_t *from = wl_shm_buffer_get_data(s->attached);
@@ -285,15 +328,16 @@ static void commit(surface *s) {
       h2->copy = malloc((size_t)h2->size);
       memcpy(h2->copy, from, (size_t)h2->size);
       h2->left = c.o.hold + 1;
+      h2->window = is_window(s) ? s : c.window;
       h2->gone.notify = buffer_gone;
       wl_resource_add_destroy_listener(h2->resource, &h2->gone);
       h2->next = c.held;
       c.held = h2;
     }
-    if (s == c.window) {
+    if (is_window(s)) {
       for (held *h2 = c.held, *next; h2; h2 = next) {
         next = h2->next;
-        if (--h2->left == 0)
+        if (h2->window == s && --h2->left == 0)
           release(h2);
       }
     }
@@ -351,6 +395,16 @@ static int on_request(const void *impl, void *target, uint32_t opcode, const str
       c.offer = NULL;
     if (r == c.source)
       c.source = NULL;
+    if (r == c.toplevel) {
+      const opened o = c.below_count > 0 ? c.below[--c.below_count] : (opened){0};
+      c.window = o.window;
+      c.xdg_surface = o.xdg_surface;
+      c.toplevel = o.toplevel;
+      c.fractional = o.fractional;
+      c.decoration = o.decoration;
+    }
+    if (strcmp(type, "xdg_surface") == 0 || strcmp(type, "wl_surface") == 0)
+      CHECK(r != c.xdg_surface && (!c.window || r != c.window->resource)); /* the wrong order */
     wl_resource_destroy(r);
   } else if (IS("wl_compositor", "create_surface")) {
     s = calloc(1u, sizeof(*s));
@@ -428,6 +482,12 @@ static int on_request(const void *impl, void *target, uint32_t opcode, const str
     c.fractional = create(&wp_fractional_scale_v1_interface, 1, a[0].n, NULL, NULL);
     wp_fractional_scale_v1_send_preferred_scale(c.fractional, (uint32_t)c.o.scale120);
   } else if (IS("xdg_wm_base", "get_xdg_surface")) {
+    if (c.window) {
+      CHECK(c.below_count < 4);
+      c.below[c.below_count++] =
+          (opened){c.window, c.xdg_surface, c.toplevel, c.fractional, c.decoration};
+      c.fractional = c.decoration = NULL;
+    }
     c.window = surface_of((struct wl_resource *)a[1].o);
     c.xdg_surface = create(&xdg_surface_interface, version, a[0].n, NULL, NULL);
   } else if (IS("xdg_wm_base", "pong")) {
@@ -443,6 +503,19 @@ static int on_request(const void *impl, void *target, uint32_t opcode, const str
   } else if (IS("xdg_toplevel", "set_min_size")) {
     c.min_w = a[0].i;
     c.min_h = a[1].i;
+  } else if (IS("xdg_toplevel", "set_parent")) {
+    c.parent = (struct wl_resource *)a[0].o;
+  } else if (IS("xdg_toplevel_icon_manager_v1", "create_icon")) {
+    create(&xdg_toplevel_icon_v1_interface, 1, a[0].n, NULL, NULL);
+  } else if (IS("xdg_toplevel_icon_v1", "add_buffer")) {
+    struct wl_shm_buffer *b = wl_shm_buffer_get((struct wl_resource *)a[0].o);
+    const uint32_t *pixels = wl_shm_buffer_get_data(b);
+    c.icon_size = wl_shm_buffer_get_width(b);
+    CHECK(c.icon_size == wl_shm_buffer_get_height(b));
+    c.icon = pixels[c.icon_size * c.icon_size / 2 + c.icon_size / 2];
+  } else if (IS("xdg_toplevel_icon_manager_v1", "set_icon")) {
+    if (!a[1].o)
+      c.icon_size = 0;
   } else if (strcmp(type, "xdg_toplevel") == 0) {
     snprintf(c.request, sizeof(c.request), "%s", name);
     if (strcmp(name, "resize") == 0)
@@ -593,15 +666,24 @@ static void configure(int w, int h, const char *states) { /* one digit each */
 
 /* What the window shows has to be what a painter who starts from nothing would paint. */
 static void check_picture(void) {
+  const void *target = client_ui->target;
+  const int most = c.window->on_screen ? 5 : 0; /* the GPU rounds in another way */
   uint32_t *full;
   int wrong = 0;
-  if (c.gone || c.on_screen) /* what the GPU shows is not painted in one go */
+  if (c.gone)
     return;
   ++checks;
   full = malloc((size_t)c.window->w * (size_t)c.window->h * 4u);
   rw_ui_paint(client_ui, full, c.window->w, RW_PIXEL_BGRX);
-  for (int i = 0; i < c.window->w * c.window->h; ++i)
-    wrong += ((full[i] ^ c.window->image[i]) & 0xffffffu) != 0u;
+  client_ui->target = target; /* else all of it would be painted the next time */
+  for (int i = 0; i < c.window->w * c.window->h; ++i) {
+    for (int shift = 0; shift < 24; shift += 8) {
+      if (abs((int)(full[i] >> shift & 255u) - (int)(c.window->image[i] >> shift & 255u)) > most) {
+        ++wrong;
+        break;
+      }
+    }
+  }
   if (wrong)
     FAIL("%s: %d wrong pixels of %dx%d", c.o.name, wrong, c.window->w, c.window->h);
   free(full);
@@ -642,6 +724,7 @@ static void start(options o, rw_view_fn view, void *user) {
   add_global(&wp_cursor_shape_manager_v1_interface, 1);
   add_global(&zxdg_decoration_manager_v1_interface, 1);
   add_global(&zwp_text_input_manager_v3_interface, 1);
+  add_global(&xdg_toplevel_icon_manager_v1_interface, 1);
   if (o.dmabuf_version > 0)
     add_global(&zwp_linux_dmabuf_v1_interface, o.dmabuf_version);
   CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) == 0);
@@ -1106,7 +1189,8 @@ static void test_input_method(void) {
   CHECK(!c.text_enabled);
   click(m.r_name);
   CHECK(c.text_enabled && c.text_purpose == 0 && c.text_hint == 0);
-  CHECK(rw_contains(m.r_name, c.text_rect.x, c.text_rect.y) && c.text_rect.h == RW_TEXT_H + 4);
+  CHECK(rw_contains(m.r_name, c.text_rect.x, c.text_rect.y) &&
+        c.text_rect.h == rw_font_text_height(NULL) + 4);
   x = c.text_rect.x;
   text_done("ni'hao", 6, NULL);
   check_picture();
@@ -1354,6 +1438,73 @@ static bool find_modifier(void) {
   return ok;
 }
 
+/* The GPU stops working whenever `breaks` is set. */
+typedef struct fragile {
+  bool breaks;
+  int number;
+  bool gpu, off;
+} fragile;
+
+static void paint_fragile(rw_canvas *cv, rw_rect r, const void *data) {
+  const fragile *f = *(fragile *const *)data;
+  void (*enable)(unsigned);
+  rw_canvas_rect(cv, r, RW_RGB(200, 100, 0));
+  *(void **)&enable = rwi_gl_function("glEnable");
+  if (f->breaks)
+    enable(0xdeadu); /* no such thing: an error */
+}
+
+static void fragile_view(rw_ui *ui, void *user) {
+  fragile *f = user;
+  const struct {
+    fragile *f;
+    uint64_t number;
+  } data = {f, (uint64_t)++f->number};
+  rw_ui_set_gpu(ui, !f->off);
+  f->gpu = rw_ui_uses_gpu(ui);
+  rw_text(ui, "Text");
+  rw_draw_custom(ui, (rw_rect){20, 60, 90, 40}, paint_fragile, &data, sizeof(data));
+  rw_wake_after(ui, 50);
+}
+
+static void step_fragile(fragile *f, bool breaks, bool off, bool on_gpu) {
+  f->breaks = breaks;
+  f->off = off;
+  pass_ms(50);
+  for (int i = 0; i < 100 && on_gpu && !c.window->on_screen; ++i) /* it takes a while to start */
+    settle();
+  check_picture();
+  CHECK((c.window->on_screen != NULL) == on_gpu);
+}
+
+static void test_loss(options o) {
+  fragile f = {0};
+  under = NULL;
+  start(o, fragile_view, &f);
+  pass_ms(50);
+  step_fragile(&f, false, false, true);
+  step_fragile(&f, true, false, false); /* once can happen */
+  step_fragile(&f, false, false, false);
+  CHECK(!f.gpu);
+  pass_ms(1000);
+  step_fragile(&f, false, false, true);
+  step_fragile(&f, false, false, true);
+  CHECK(f.gpu);
+  step_fragile(&f, true, false, false);
+  pass_ms(1000);
+  step_fragile(&f, false, false, false); /* twice is enough */
+  step_fragile(&f, false, false, false);
+  CHECK(!f.gpu);
+  step_fragile(&f, false, true, false);
+  step_fragile(&f, false, false, true); /* asked for again */
+  step_fragile(&f, false, true, false);
+  step_fragile(&f, false, true, false);
+  stop();
+}
+
+static void test_windows(options o);
+static void random_walk(options o, rw_view_fn view, void *user, int steps);
+
 static void test_gpu(void) {
   static const options all[] = {{"takes dmabufs", NULL, 8, 6, 2, 0, 120, 4, false},
                                 {"does not tell its GPU", NULL, 8, 6, 2, 0, 120, 3, false},
@@ -1376,12 +1527,17 @@ static void test_gpu(void) {
       }
       pass_ms(50);
       check_glowing(&g);
-      CHECK((c.on_screen != NULL) == direct);
+      CHECK((c.window->on_screen != NULL) == direct);
     }
     CHECK(direct ? c.gpu_commits > 10 : c.gpu_commits == 0);
     stop();
     rw_gl_free(&g.gl);
   }
+  test_loss(all[0]);
+  test_windows(all[0]);
+  random_walk(all[0], gallery_view, &gallery_state, 150);
+  random_walk(all[0], workbench_view, &workbench_state, 150);
+  random_walk(all[0], board_view, &board_state, 150);
   rwi_gl_close(&gpu.context);
 }
 
@@ -1463,6 +1619,136 @@ static void random_walk(options o, rw_view_fn view, void *user, int steps) {
   stop();
 }
 
+/* ---- Several windows ---- */
+
+typedef struct pair {
+  bool open, modal, fullscreen;
+  int clicks, child_clicks;
+  char text[32];
+  const rw_image *icon;
+  rw_rect r_button, r_text, r_child;
+  rw_ui *child;
+} pair;
+
+static void pair_child_view(rw_ui *ui, void *user) {
+  pair *m = user;
+  m->child = ui;
+  if (rw_button(ui, "Child"))
+    ++m->child_clicks;
+  m->r_child = rw_last_rect(ui);
+  rw_input(ui, "Text", m->text, sizeof(m->text));
+  m->r_text = rw_item_rect(ui);
+}
+
+static void pair_view(rw_ui *ui, void *user) {
+  pair *m = user;
+  if (rw_button(ui, "Main"))
+    ++m->clicks;
+  m->r_button = rw_last_rect(ui);
+  rw_textf(ui, "%d %s", m->child_clicks, m->text);
+  if (rw_shortcut(ui, 0u, RW_KEY_F1 + 10))
+    rw_set_fullscreen(ui, !rw_is_fullscreen(ui));
+  if (rw_shortcut(ui, 0u, RW_KEY_F1))
+    m->open = true;
+  m->fullscreen = rw_is_fullscreen(ui);
+  rw_set_icon(ui, m->icon);
+  rw_set_title(ui, m->clicks ? "Clicked" : "New");
+  rw_window(ui, "child", &m->open,
+            (rw_window_opts){.title = "Child",
+                             .width = 200,
+                             .height = 150,
+                             .modal = m->modal,
+                             .view = pair_child_view,
+                             .user = user});
+}
+
+static void test_windows(options o) {
+  enum { K_F1 = 59, K_F11 = 87 };
+  static const uint32_t half_red[1] = {0x80ff0000u};
+  static const rw_image icon = {half_red, 1, 1, 0u};
+  pair m = {.icon = &icon};
+  surface *first;
+  struct wl_resource *first_toplevel;
+  rw_ui *first_ui;
+
+  under = NULL;
+  start(o, pair_view, &m);
+  first = c.window;
+  first_toplevel = c.toplevel;
+  first_ui = client_ui;
+  CHECK(strcmp(c.title, "New") == 0);
+  CHECK(c.icon_size == 128 && c.icon == 0x80800000u); /* premultiplied */
+  click(m.r_button);
+  CHECK(m.clicks == 1 && strcmp(c.title, "Clicked") == 0);
+
+  wl_keyboard_send_enter(c.keyboard, next_serial(), first->resource, &(struct wl_array){0});
+  tap(K_F11);
+  CHECK(strcmp(c.request, "set_fullscreen") == 0 && !m.fullscreen);
+  configure(800, 600, "2");
+  settle();
+  CHECK(m.fullscreen && c.window->w == 800);
+  tap(K_F11);
+  CHECK(strcmp(c.request, "unset_fullscreen") == 0);
+  configure(0, 0, "");
+  settle();
+  CHECK(!m.fullscreen && c.window->w == 400);
+  check_picture();
+
+  for (int round = 0; round < 3; ++round) { /* the numbers of objects are used again */
+    const int before = m.child_clicks;
+    m.modal = round == 1;
+    m.text[0] = '\0';
+    c.parent = NULL;
+    tap(K_F1);
+    CHECK(m.open && c.window != first && c.parent == (m.modal ? first_toplevel : NULL));
+    CHECK(strcmp(c.title, "Child") == 0);
+    if (c.window == first)
+      break;
+    configure(0, 0, "4");
+    settle();
+    for (int i = 0; i < 100 && !c.window->image; ++i) /* a GPU takes a while to start */
+      settle();
+    client_ui = m.child;
+    CHECK(c.window->image && c.window->w == 200 && c.window->h == 150);
+    check_picture();
+
+    click(m.r_child);
+    CHECK(m.child_clicks == before + 1 && m.clicks == 1);
+    click(m.r_text);
+    wl_keyboard_send_leave(c.keyboard, next_serial(), first->resource);
+    wl_keyboard_send_enter(c.keyboard, next_serial(), c.window->resource, &(struct wl_array){0});
+    tap(K_A);
+    CHECK(strcmp(m.text, "a") == 0);
+    check_picture();
+
+    /* What the other window shows of it, and whether it can be used. */
+    click_at(first, m.r_button.x + 5, m.r_button.y + 5);
+    CHECK(m.clicks == (m.modal ? 1 : 2));
+    m.clicks = 1;
+    {
+      surface *child = c.window;
+      c.window = first;
+      client_ui = first_ui;
+      rw_ui_invalidate(first_ui);
+      check_picture();
+      c.window = child;
+    }
+
+    if (round == 2) /* closing the first one closes both */
+      break;
+    xdg_toplevel_send_close(c.toplevel);
+    under = NULL;
+    wl_pointer_send_leave(c.pointer, next_serial(), first->resource);
+    settle();
+    CHECK(!m.open && c.window == first && c.toplevel == first_toplevel);
+    client_ui = first_ui;
+    check_picture();
+    wl_keyboard_send_enter(c.keyboard, next_serial(), first->resource, &(struct wl_array){0});
+  }
+  xdg_toplevel_send_close(first_toplevel);
+  stop();
+}
+
 int main(int argc, char **argv) {
   static const options all[] = {
       {"modern", NULL, 8, 6, 2, 0, 120},
@@ -1485,6 +1771,9 @@ int main(int argc, char **argv) {
     test_frame(argc > 2 ? argv[2] : NULL);
     test_hidden();
     test_scales();
+    test_windows(modern);
+    test_windows((options){"holds buffers", "zxdg_decoration_manager_v1", 7, 6, 2, 2, 120});
+    test_windows((options){"old", "wp_viewporter wp_fractional_scale_manager_v1", 5, 4, 2, 0, 120});
   }
   for (size_t i = 0u; i < sizeof(all) / sizeof(all[0]); ++i) {
     if (part[0] && only != (int)i)

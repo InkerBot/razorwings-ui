@@ -1,31 +1,44 @@
 #!/usr/bin/env python3
-"""Turns bitmap fonts into C source with only the characters an application uses.
+"""Puts fonts into a C source file, with only the characters an application uses.
 
 Normally run by the CMake function rw_embed_font(). It reads the application's sources (and the
-headers they include with quotes), collects every character found in string literals that the
-built-in font lacks, and writes an `rw_font` with exactly these glyphs. If the fonts lack one of
-them, the build fails and names the place.
+headers they include with quotes), collects every character found in string literals, and writes an
+`rw_font_data` that has them. If none of the fonts has one of them, the build fails and names the
+place.
 
-Font formats: .hex (GNU Unifont), .bdf, both optionally gzipped, and the text format of
-tools/fonts/block.txt. The built-in font is made with:
+Bitmap fonts: .hex (GNU Unifont), .bdf, both optionally gzipped, and the text format of
+tools/fonts/block.txt. They extend the built-in font, so only what that lacks is taken from them.
 
-  tools/rw_font.py --builtin rw_font_block --font tools/fonts/block.txt --out src/core/font_block.c
+Vector fonts: .ttf, .otf, and .ttc, where "#2" after the name selects the third font of a
+collection. fontTools reduces them to what is needed (`pip install fonttools`). Without it they are
+embedded as they are.
+
+The built-in font is made with:
+
+  tools/rw_font.py --builtin rwi_font_block --font tools/fonts/block.txt --out src/text/font_block.c
 """
 
 import argparse
 import gzip
 import os
 import re
+import struct
 import sys
 
 ASCII = range(0x20, 0x7F)
 
-BUILTIN = "rw_font_block"
 BUILTIN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts", "block.txt")
 
-# See rw_font in font.h. Embedded fonts share the metrics of the built-in one, but have full
-# resolution: one of their pixels is one logical pixel.
-BUILTIN_PIXEL, ASCENT, SPACING = 2, 14, 2
+# Size of a pixel of the built-in font in logical pixels. Those of other bitmap fonts are 1.
+BUILTIN_PIXEL = 2
+
+VECTOR = (".ttf", ".otf", ".ttc", ".otc")
+# What the library itself writes, if the fonts have it.
+OPTIONAL = {0x2026, 0x2022, 0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D}
+# What text is shaped with, see src/text/shape.c.
+FEATURES = """ccmp locl rlig calt clig liga rclt kern mark mkmk curs dist abvm blwm
+    isol fina fin2 fin3 medi med2 init ljmo vjmo tjmo stch mset rtlm rtla ltra ltrm
+    nukt akhn rphf rkrf pref blwf abvf half pstf vatu cjct cfar pres abvs blws psts haln""".split()
 
 
 class Glyph:
@@ -124,7 +137,7 @@ def read_font(path, wanted):
     kind = os.path.splitext(path[:-3] if path.endswith(".gz") else path)[1]
     reader = {".hex": read_hex, ".bdf": read_bdf, ".txt": read_art}.get(kind)
     if not reader:
-        sys.exit("error: %s: unknown font format, expected .hex, .bdf or .txt" % path)
+        sys.exit("error: %s: unknown font format, expected .ttf, .otf, .ttc, .hex or .bdf" % path)
     with opener(path, "rt", encoding="utf-8", errors="replace") as f:
         return dict(reader(f, wanted))
 
@@ -198,56 +211,164 @@ def charset(name):
     sys.exit("error: unknown charset %r, expected latin1, gb2312-1, gb2312, gbk, big5 or all" % name)
 
 
+# ---- Vector fonts ----
+
+
+def split_index(path):
+    name, _, index = path.rpartition("#")
+    return (name, int(index)) if name and index.isdigit() else (path, 0)
+
+
+def is_vector(path):
+    return split_index(path)[0].lower().endswith(VECTOR)
+
+
+class Vector:
+    """What has to be known about a vector font to choose characters: these few tables are read
+    here, so that fontTools is not needed for it."""
+
+    def __init__(self, path):
+        self.path = path
+        self.file, self.index = split_index(path)
+        with open(self.file, "rb") as f:
+            self.data = f.read()
+        start = 0
+        if self.data[:4] == b"ttcf":
+            count = self.u32(8)
+            if self.index >= count:
+                sys.exit("error: %s: there are only %d fonts in it" % (path, count))
+            start = self.u32(12 + 4 * self.index)
+        if self.data[start : start + 4] not in (b"\0\1\0\0", b"OTTO", b"true"):
+            sys.exit("error: %s: not a TrueType or OpenType font" % path)
+        self.tables = {}
+        for i in range(self.u16(start + 4)):
+            at = start + 12 + 16 * i
+            self.tables[self.data[at : at + 4]] = self.u32(at + 8)
+        os2, head = self.tables.get(b"OS/2"), self.tables.get(b"head")
+        self.weight = self.u16(os2 + 4) if os2 else 400
+        self.italic = bool(self.u16(head + 44) & 2) if head else False
+        self.characters = self.read_cmap()
+
+    def u16(self, at):
+        return struct.unpack_from(">H", self.data, at)[0]
+
+    def u32(self, at):
+        return struct.unpack_from(">I", self.data, at)[0]
+
+    def read_cmap(self):
+        cmap = self.tables.get(b"cmap")
+        if cmap is None:
+            sys.exit("error: %s: has no characters" % self.path)
+        found = set()
+        for i in range(self.u16(cmap + 2)):
+            platform, encoding = self.u16(cmap + 4 + 8 * i), self.u16(cmap + 6 + 8 * i)
+            at = cmap + self.u32(cmap + 8 + 8 * i)
+            if (platform, encoding) not in ((3, 1), (3, 10)) and platform != 0:
+                continue
+            kind = self.u16(at)
+            if kind == 4:
+                n = self.u16(at + 6) // 2
+                for k in range(n):
+                    last = self.u16(at + 14 + 2 * k)
+                    first = self.u16(at + 16 + 2 * n + 2 * k)
+                    delta = self.u16(at + 16 + 4 * n + 2 * k)
+                    place = at + 16 + 6 * n + 2 * k
+                    offset = self.u16(place)
+                    for c in range(first, last + 1):
+                        glyph = self.u16(place + offset + 2 * (c - first)) if offset else c
+                        if c != 0xFFFF and glyph and (glyph + delta) & 0xFFFF:
+                            found.add(c)
+            elif kind == 12:
+                for k in range(self.u32(at + 12)):
+                    first, last, glyph = struct.unpack_from(">III", self.data, at + 16 + 12 * k)
+                    found.update(range(first + (glyph == 0), last + 1))
+        return found
+
+    def subset(self, wanted):
+        try:
+            from fontTools import subset, ttLib
+        except ImportError:
+            print(
+                "%s: embedded as a whole, %.1f MB; `pip install fonttools` to have only the "
+                "characters in it that are used" % (self.file, len(self.data) / 1e6),
+                file=sys.stderr,
+            )
+            if self.data[:4] == b"ttcf" and self.index:
+                sys.exit("error: %s: fontTools is needed to take a font out of a collection" % self.path)
+            return self.data
+        import io
+        import logging
+
+        logging.getLogger("fontTools").setLevel(logging.ERROR)
+        o = subset.Options()
+        o.layout_features = FEATURES
+        o.hinting = False
+        o.legacy_kern = True
+        o.notdef_outline = True
+        o.name_IDs = [1, 2, 16, 17]
+        o.name_languages = [0x409]
+        o.drop_tables += ["DSIG", "STAT", "MVAR", "meta", "VORG", "vhea", "vmtx", "VVAR", "BASE"]
+        o.ignore_missing_unicodes = True
+        font = ttLib.TTFont(io.BytesIO(self.data), fontNumber=self.index, lazy=True)
+        font.recalcTimestamp = False  # the same input gives the same output
+        s = subset.Subsetter(o)
+        s.populate(unicodes=wanted)
+        s.subset(font)
+        out = io.BytesIO()
+        font.save(out)
+        return out.getvalue()
+
+
 # ---- Output ----
 
 
-def write_font(out, name, glyphs, fallback):
-    data, table = bytearray(), []
+def height_of(glyphs, letter, otherwise):
+    g = glyphs.get(ord(letter))
+    return -g.top if g and g.rows and g.top < 0 else otherwise
+
+
+def pack(glyphs, pixel):
+    """The format of src/text/bitmap.c."""
+    bits, table = bytearray(), bytearray()
     for code in sorted(glyphs):
         g = glyphs[code]
-        table.append(
-            "    {0x%04x, %d, %d, %d, %d, %d, %d, 0},"
-            % (code, g.advance, len(data), g.width, g.left, g.top, len(g.rows))
-        )
-        data += g.data()
-    lines = [
-        "/* Generated by tools/rw_font.py; do not edit. %d glyphs, %d bytes. */"
-        % (len(table), 12 * len(table) + len(data)),
-        "#include <razorwings/font.h>",
-        "",
-        "/* code point, advance, offset, width, x, y, height */",
-        "static const rw_font_glyph glyphs[] = {",
-        *(table or ["    {0, 0, 0, 0, 0, 0, 0, 0},"]),
-        "};",
-        "",
-        "static const uint8_t bits[] = {",
-        *(
-            "    " + " ".join("0x%02x," % b for b in data[i : i + 16])
-            for i in range(0, max(len(data), 1), 16)
-        ),
-        *([] if data else ["    0,"]),
-        "};",
-        "",
-        "const rw_font %s = {" % name,
-        "    .glyphs = glyphs,",
-        "    .bits = bits,",
-        "    .count = %d," % len(table),
-        "    .pixel = %d," % (1 if fallback else BUILTIN_PIXEL),
-        "    .ascent = %d," % ASCENT,
-        "    .spacing = %d," % SPACING,
-        "    .shadow = true,",
-        "    .fallback = %s," % ("&" + fallback if fallback else "NULL"),
-        "};",
-    ]
+        table += struct.pack(
+            ">IIbbBB", code << 8 | min(g.advance, 255), len(bits) << 8 | g.width, g.left, g.top,
+            len(g.rows), 0)
+        bits += g.data()
+    if len(bits) >= 1 << 24:
+        sys.exit("error: more than 16 MB of glyphs")
+    head = struct.pack(">4sIBBBBI", b"RWB1", len(glyphs), pixel, height_of(glyphs, "H", 10),
+                       height_of(glyphs, "x", 7), 1, 0)
+    return bytes(head + table + bits)
+
+
+def write_fonts(out, name, fonts, internal=False):
+    """`fonts`: pairs of a description and the bytes. All but the first one have private names."""
+    lines = ["/* Generated by tools/rw_font.py; do not edit. */", "#include <razorwings/font.h>"]
+    for i in reversed(range(len(fonts))):
+        about, data = fonts[i]
+        lines += ["", "/* %s, %d bytes */" % (about.replace("*/", ""), len(data))]
+        lines.append("static const uint8_t bytes_%d[] = {" % i)
+        lines += ["    " + ",".join(map(str, data[k : k + 24])) + ","
+                  for k in range(0, len(data), 24)]
+        lines.append("};")
+        after = "&font_%d" % (i + 1) if i + 1 < len(fonts) else "NULL"
+        value = "{bytes_%d, sizeof(bytes_%d), %s};" % (i, i, after)
+        if i:
+            lines.append("static const rw_font_data font_%d = %s" % (i, value))
+        else:
+            if internal:
+                lines.append("extern const rw_font_data %s;" % name)
+            lines.append("const rw_font_data %s = %s" % (name, value))
     with open(out, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
-    return 12 * len(table) + len(data)
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--name", default="app_font")
-    p.add_argument("--builtin", metavar="NAME", help="write all glyphs, without a base font")
+    p.add_argument("--builtin", metavar="NAME", help="write all glyphs, for the library itself")
     p.add_argument("--font", action="append", required=True, help="earlier ones take precedence")
     p.add_argument("--charset", action="append", default=[])
     p.add_argument("--text", action="append", default=[], help="file whose whole content counts")
@@ -263,7 +384,8 @@ def main():
         missing = [chr(c) for c in ASCII if c not in glyphs]
         if missing:
             sys.exit("error: %s lacks %s" % (a.font[0], " ".join(missing)))
-        write_font(a.out, a.builtin, glyphs, None)
+        about = "%d glyphs" % len(glyphs)
+        write_fonts(a.out, a.builtin, [(about, pack(glyphs, BUILTIN_PIXEL))], internal=True)
         return
 
     used = {}
@@ -278,19 +400,48 @@ def main():
         if name != "all":
             for c in charset(name):
                 used.setdefault(c, "")
+    everything = "all" in a.charset
 
+    # With a vector font first, that one also has the Latin letters. Otherwise the built-in one does.
+    vectors = [Vector(path) for path in a.font if is_vector(path)]
+    pixel = not is_vector(a.font[0])
     builtin = read_font(BUILTIN_FILE, None)
-    for c in builtin:
-        used.pop(c, None)
-        required.pop(c, None)
-
-    glyphs = {}
+    covered = set(builtin) if pixel else set()
+    fonts, count, glyphs = [], 0, {}
     for path in a.font:
-        wanted = None if "all" in a.charset else used.keys() - glyphs.keys()
+        if is_vector(path):
+            continue
+        wanted = None if everything else used.keys() - glyphs.keys()
         for code, g in read_font(path, wanted).items():
             if code not in builtin:
                 glyphs.setdefault(code, g)
-    missing = sorted(c for c in required if c not in glyphs)
+    if glyphs:
+        fonts.append(("%d glyphs of %s" % (len(glyphs), ", ".join(
+            os.path.basename(p) for p in a.font if not is_vector(p))), pack(glyphs, 1)))
+        count += len(glyphs)
+        covered |= glyphs.keys()
+
+    styles = {}  # what earlier fonts of the same weight have
+    for v in vectors:
+        style = styles.setdefault((v.weight, v.italic), set(covered) if pixel else set())
+        wanted = set(v.characters) if everything else v.characters & (
+            used.keys() | set(ASCII) | {0xA0} | OPTIONAL)
+        wanted -= style
+        if not wanted & (used.keys() | set(ASCII)):
+            print("%s: has nothing that is needed" % v.path, file=sys.stderr)
+            continue
+        style |= wanted
+        covered |= wanted
+        # The marks that shaping looks for on its own.
+        joiners = {0x200C, 0x200D, 0x25CC} & v.characters
+        fonts.append(("%d characters of %s" % (len(wanted), os.path.basename(v.path)),
+                      v.subset(wanted | joiners)))
+        count += len(wanted)
+    fonts.sort(key=lambda f: f[1][:4] == b"RWB1" and not pixel)
+
+    ignorable = {0x00AD, 0x061C, 0xFEFF, *range(0x200B, 0x2010), *range(0x202A, 0x202F),
+                 *range(0x2060, 0x2070), *range(0xFE00, 0xFE10), *range(0xE0100, 0xE01F0)}
+    missing = sorted(c for c in required if c not in covered and c not in ignorable)
     for c in missing:
         print(
             "%s: %s: no glyph for %s (U+%04X)"
@@ -300,12 +451,15 @@ def main():
     if missing and not a.allow_missing:
         sys.exit(1)
 
-    size = write_font(a.out, a.name, glyphs, BUILTIN)
+    if not fonts:
+        fonts.append(("nothing that the built-in font lacks", pack({0x20: builtin[0x20]}, 1)))
+    write_fonts(a.out, a.name, fonts)
     if a.depfile:
+        inputs = [BUILTIN_FILE] + files + a.text + [split_index(f)[0] for f in a.font]
         escape = lambda s: s.replace("\\", "/").replace(" ", "\\ ")
         with open(a.depfile, "w", encoding="utf-8") as f:
-            f.write("%s: %s\n" % (escape(a.out), " ".join(escape(x) for x in [BUILTIN_FILE] + files + a.text + a.font)))
-    print("%s: %d glyphs, %.1f KB" % (a.name, len(glyphs), size / 1024))
+            f.write("%s: %s\n" % (escape(a.out), " ".join(escape(x) for x in inputs)))
+    print("%s: %d characters, %.1f KB" % (a.name, count, sum(len(f[1]) for f in fonts) / 1024))
 
 
 if __name__ == "__main__":

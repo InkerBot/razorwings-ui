@@ -6,6 +6,7 @@
 
 #include <android/choreographer.h>
 #include <android/configuration.h>
+#include <android/window.h>
 
 #include <sys/eventfd.h>
 #include <sys/timerfd.h>
@@ -48,14 +49,16 @@ static void on_frame(long time, void *data) {
 /* The system copies what is outside the damaged area from the buffer shown before, or extends the
  * area if it cannot. */
 static void present(android_shell *s, bool everything) {
-  const rwi_native native = {NULL, (unsigned long)s->window, WINDOW_FORMAT_RGBA_8888, 0u};
+  const rwi_native native = {NULL, (uintptr_t)s->window, WINDOW_FORMAT_RGBA_8888, 0u};
   int width = ANativeWindow_getWidth(s->window), height = ANativeWindow_getHeight(s->window);
   bool gpu = rwi_shell_use_gpu(&s->shell, &native);
+  const rw_rect *dirty;
   rw_rect d;
   ARect bounds;
   ANativeWindow_Buffer buffer;
+  int count;
 
-  if (gpu && rwi_shell_show(&s->shell, 0, width, height))
+  if (gpu && rwi_shell_show(&s->shell, 0, &dirty, &count))
     return;
   d = everything || gpu ? (rw_rect){0, 0, width, height} : rw_ui_damage(s->shell.ui);
   bounds = (ARect){d.x, d.y, d.x + d.w, d.y + d.h};
@@ -92,7 +95,7 @@ static void update(android_shell *s, bool force_paint) {
 
   if (rwi_shell_update(&s->shell, now_ms()) || force_paint)
     present(s, force_paint);
-  if (rw_ui_should_quit(ui)) {
+  if (!rwi_shell_sync(&s->shell)) {
     ANativeActivity_finish(s->activity);
     return;
   }
@@ -359,6 +362,16 @@ static void on_destroy(ANativeActivity *activity) {
   activity->instance = NULL;
 }
 
+/* There is only one window, and without the status bar it fills the screen. */
+static void set_fullscreen(void *ctx, rwi_shell *s, bool on) {
+  ANativeActivity_setWindowFlags(((android_shell *)ctx)->activity,
+                                 on ? AWINDOW_FLAG_FULLSCREEN : 0u,
+                                 on ? 0u : AWINDOW_FLAG_FULLSCREEN);
+  rwi_shell_fullscreen(s, on);
+}
+
+static const rwi_platform platform = {.set_fullscreen = set_fullscreen};
+
 int rw_app_run(const rw_app *app) {
   (void)app;
   return 1; /* the system starts the activity below; use RW_MAIN */
@@ -380,7 +393,7 @@ JNIEXPORT void ANativeActivity_onCreate(ANativeActivity *activity, void *saved, 
   s->wake = eventfd(0u, EFD_NONBLOCK | EFD_CLOEXEC);
   ALooper_addFd(ALooper_forThread(), s->wake, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, on_wake,
                 s);
-  rwi_shell_start(&s->shell, rw_android_app(), wake, s);
+  rwi_shell_start(&s->shell, rw_android_app(), NULL, &platform, s, wake, s);
   rw_ui_set_clipboard(s->shell.ui, rwi_android_clipboard(s));
 
   activity->instance = s;

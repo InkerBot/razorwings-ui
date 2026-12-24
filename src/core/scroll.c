@@ -164,11 +164,24 @@ static int distance(int at, int size, int from, int view) {
 
 void rw_reveal(rw_ui *ui, rw_rect r) {
   rwi_box *b = enclosing(ui);
+  int top;
   if (!b)
     return;
-  scroll_by(ui, b->scroll, distance(r.y, r.h, b->view.y, b->view.h) - b->view.y);
+  top = b->view.y + b->sticky;
+  scroll_by(ui, b->scroll, distance(r.y, r.h, top, rwi_max(b->view.h - b->sticky, 1)) - top);
   scroll_by(ui, b->scroll + RWI_AXIS_X * RWI_SCROLL_AXIS,
             distance(r.x, r.w, b->view.x, b->view.w) - b->view.x);
+}
+
+rw_rect rw_sticky(rw_ui *ui, int height) {
+  rwi_box *b = rwi_current(ui);
+  rw_rect r = rw_layout(ui, RW_FILL, height);
+  if (b->kind != RWI_SCROLL)
+    return r;
+  if (b->scroll)
+    r.y = b->view.y;
+  b->sticky = height;
+  return r;
 }
 
 void rw_scroll_to(rw_ui *ui, int y) {
@@ -182,10 +195,15 @@ void rw_scroll_to(rw_ui *ui, int y) {
 rw_list rw_list_begin(rw_ui *ui, int count, int row_h) {
   rwi_box *b = rwi_current(ui);
   rw_list l = {0};
+  int marked;
   l.count = rwi_max(count, 0);
   l.row_h = rwi_max(row_h, 1);
   l.top = b->cy;
   l.base = b->count;
+  l.options = rwi_options_so_far(ui);
+  marked = rwi_row_to_reveal(ui, l.count);
+  if (marked >= 0)
+    rw_reveal(ui, (rw_rect){ui->clip.x, l.top + marked * l.row_h, 1, l.row_h});
   l.index = rwi_clamp((ui->clip.y - l.top) / l.row_h, 0, l.count) - 1;
   l.last = rwi_clamp((ui->clip.y + ui->clip.h - l.top) / l.row_h, -1, l.count - 1);
   return l;
@@ -199,9 +217,11 @@ bool rw_list_next(rw_ui *ui, rw_list *l) {
   if (l->open) {
     ++l->index;
     b->cy = l->top + l->index * l->row_h;
+    rwi_options_skip_to(ui, l->options + l->index);
     rw_push_id_int(ui, l->index);
   } else {
     b->cy = l->top + l->count * l->row_h;
+    rwi_options_skip_to(ui, l->options + l->count);
     b->count = l->base + l->count;
     b->bottom = rwi_max(b->bottom, b->cy - b->gap);
   }

@@ -82,7 +82,7 @@ static void table_pane(rw_ui *ui) {
   static const char *const kinds[] = {"Mesh", "Sprite", "Sound", "Script"};
   rw_scroll_begin_ex(ui, "assets", (rw_scroll_opts){.content_w = 800});
   rw_table t = rw_table_begin(ui, columns, 6);
-  rw_list rows = rw_list_begin(ui, 10000, RW_TABLE_ROW_H);
+  rw_list rows = rw_list_begin(ui, 10000, rw_table_row_h(ui));
   while (rw_list_next(ui, &rows)) {
     int i = rows.index;
     rw_table_row(ui, &t, false);

@@ -11,6 +11,7 @@
 #include <string.h>
 
 static rwi_shell g_shell;
+static const rwi_platform platform; /* see below */
 
 static bool clipboard_write(void *ctx, const char *text) {
   NSString *string = [NSString stringWithUTF8String:text];
@@ -164,6 +165,8 @@ static NSUInteger index_of(UITextPosition *position) {
     rwi_repaint(&g_shell, size, scale, ^(CGRect r) {
       [self setNeedsDisplayInRect:r];
     });
+
+  (void)rwi_shell_sync(&g_shell); /* apps do not quit by themselves here */
 
   [self updateKeyboard];
 
@@ -457,6 +460,10 @@ static NSUInteger index_of(UITextPosition *position) {
   };
 }
 
+- (BOOL)prefersStatusBarHidden {
+  return g_shell.fullscreen;
+}
+
 - (UIStatusBarStyle)preferredStatusBarStyle {
   rw_color bg = rw_get_theme(g_shell.ui)->background;
   return ((bg >> 8) & 0xffu) < 128u ? UIStatusBarStyleLightContent
@@ -489,10 +496,20 @@ static NSUInteger index_of(UITextPosition *position) {
 
 @end
 
+/* There is only one window, and without the status bar it fills the screen. */
+static void set_fullscreen(void *ctx, rwi_shell *s, bool on) {
+  (void)ctx;
+  [[UIApplication sharedApplication]
+          .delegate.window.rootViewController setNeedsStatusBarAppearanceUpdate];
+  rwi_shell_fullscreen(s, on);
+}
+
+static const rwi_platform platform = {.set_fullscreen = set_fullscreen};
+
 /* Never returns: iOS apps end with their process. */
 int rw_app_run(const rw_app *app) {
   rw_clipboard clipboard = {NULL, clipboard_write, clipboard_read};
-  rwi_shell_start(&g_shell, app, rwi_apple_wake, NULL);
+  rwi_shell_start(&g_shell, app, NULL, &platform, NULL, rwi_apple_wake, NULL);
   rw_ui_set_clipboard(g_shell.ui, clipboard);
   if (UIAccessibilityIsReduceMotionEnabled())
     rw_set_motion(g_shell.ui, false);

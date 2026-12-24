@@ -165,7 +165,7 @@ static void pie(rw_ui *ui, drawing *d) {
   }
   (void)snprintf(text, sizeof(text), "%.0f%%", (double)shares[d->slice] * 100.0);
   w = rw_measure_text(ui, text, strlen(text), 0).w;
-  rw_draw_text(ui, (int)cx - w / 2, (int)cy - RW_TEXT_H / 2, t->text, text, strlen(text));
+  rw_draw_text(ui, (int)cx - w / 2, (int)cy - rw_get_text_h(ui) / 2, t->text, text, strlen(text));
 }
 
 /* ---- Pixels ---- */

@@ -48,7 +48,7 @@ void rwi_dmabuf_event(wayland *x) {
 static bool ask(wayland *x) {
   rwi_wl *w = &x->wl;
   uint32_t newer, feedback;
-  if (x->dmabuf_version < 4u)
+  if (x->dmabuf)
     return false;
   x->dmabuf = rwi_bind(x, x->dmabuf_name, "zwp_linux_dmabuf_v1", 3u, WL_DMABUF);
   newer = rwi_bind(x, x->dmabuf_name, "zwp_linux_dmabuf_v1", 4u, WL_DMABUF);
@@ -64,8 +64,8 @@ static bool ask(wayland *x) {
 
 /* Gives the target another size. Returns the object that describes it to the compositor, 0 if that
  * is not possible. */
-static uint32_t describe(wayland *x, int target, int width, int height) {
-  const rwi_display_functions *gpu = rwi_display_functions_of(x->shell.ui);
+static uint32_t describe(window *v, int target, int width, int height) {
+  wayland *x = v->x;
   rwi_wl *w = &x->wl;
   rwi_dmabuf m = {0};
   bool ok = false;
@@ -73,7 +73,7 @@ static uint32_t describe(wayland *x, int target, int width, int height) {
 
   for (int i = 0; i < RWI_PLANES; ++i)
     m.fd[i] = -1;
-  if (gpu->export(x->shell.display, target, width, height, &m) &&
+  if (rwi_display_export(v->shell.display, target, width, height, &m) &&
       (m.format == WITH_ALPHA || m.format == WITHOUT_ALPHA)) {
     for (int i = 0; i < x->modifier_count; ++i)
       ok = ok || x->modifiers[i] == m.modifier;
@@ -92,8 +92,10 @@ static uint32_t describe(wayland *x, int target, int width, int height) {
   return id;
 }
 
-static bool works(wayland *x, int width, int height) {
-  uint32_t params = describe(x, 0, width, height);
+static bool works(window *v, int width, int height) {
+  wayland *x = v->x;
+  uint32_t params = describe(v, 0, width, height);
+  x->dmabuf_works = false;
   if (!params)
     return false;
   rwi_wl_send(&x->wl, params, WL_PARAMS_CREATE, "uuuu", width, height, WITHOUT_ALPHA, 0u);
@@ -102,24 +104,31 @@ static bool works(wayland *x, int width, int height) {
   return x->dmabuf_works;
 }
 
-bool rwi_dmabuf_start(wayland *x) {
+bool rwi_dmabuf_start(window *v) {
+  wayland *x = v->x;
   rwi_native native = {NULL, 0u, 0u, 0u};
-  if (x->shell.display || x->shell.no_gpu || !rwi_display_functions_of(x->shell.ui))
+  if (v->shell.display || v->shell.no_gpu)
     return false;
-  x->shell.no_gpu = !ask(x);
+  if (x->dmabuf_version < 4u || !rwi_display_wanted(v->shell.ui)) {
+    v->shell.no_gpu = true;
+    return false;
+  }
+  v->shell.no_gpu = !x->gpu_device && !ask(x); /* one window asks for all */
   native.device = x->gpu_device;
-  if (rwi_shell_use_gpu(&x->shell, &native) &&
-      !works(x, to_pixels(x, x->width), to_pixels(x, x->height)))
-    rwi_shell_lose_gpu(&x->shell);
+  if (rwi_shell_use_gpu(&v->shell, &native) &&
+      !works(v, to_pixels(v, v->width), to_pixels(v, v->height)))
+    rwi_shell_lose_gpu(&v->shell);
   return true;
 }
 
-bool rwi_dmabuf_paint(wayland *x, buffer *b, int width, int height) {
-  const int target = (int)(b - x->buffers);
+bool rwi_dmabuf_paint(window *v, buffer *b, int width, int height, const rw_rect **dirty,
+                      int *count) {
+  const int target = (int)(b - v->buffers);
+  wayland *x = v->x;
   if (b->pixels || !b->id || b->width != width || b->height != height) {
-    uint32_t params = describe(x, target, width, height);
+    uint32_t params = describe(v, target, width, height);
     if (!params) {
-      rwi_shell_lose_gpu(&x->shell);
+      rwi_shell_lose_gpu(&v->shell);
       return false;
     }
     rwi_buffer_free(x, b);
@@ -130,5 +139,5 @@ bool rwi_dmabuf_paint(wayland *x, buffer *b, int width, int height) {
                 WITHOUT_ALPHA, 0u);
     rwi_wl_destroy(&x->wl, params, 0);
   }
-  return rwi_shell_show(&x->shell, target, width, height);
+  return rwi_shell_show(&v->shell, target, dirty, count);
 }

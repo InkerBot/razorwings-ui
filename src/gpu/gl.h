@@ -36,12 +36,16 @@ bool rwi_gl_is_software(const char *renderer);
 /* ---- Windows ---- */
 
 /* The same for a window of X11, or of Android if x11_display is NULL; `visual` is its format there.
- * Closing it ends the display with all contexts in it. */
-bool rwi_gl_open_window(rwi_gl_context *c, void *x11_display, unsigned long window,
-                        unsigned long visual);
+ * Closing the last one ends the display with all contexts in it. */
+bool rwi_gl_open_window(rwi_gl_context *c, void *x11_display, uintptr_t window, uintptr_t visual);
 void rwi_gl_close_window(rwi_gl_context *c);
 int rwi_gl_window_height(const rwi_gl_context *c);
-bool rwi_gl_swap(const rwi_gl_context *c); /* shows what was drawn */
+/* What there is to draw into now: the picture that was shown so many swaps ago. 0 = anything. */
+unsigned rwi_gl_age(const rwi_gl_context *c);
+/* Shows what was drawn, and may wait for the screen. `changed`: x, y, width and height of what is
+ * different, from the bottom left, or NULL. If it has taken very long, it sets `*slow` and does not
+ * wait any more: the system lets windows wait that cannot be seen, and the others with them. */
+bool rwi_gl_swap(const rwi_gl_context *c, const int *changed, bool *slow);
 
 /* ---- Pictures for other contexts and programs; `c` is the current context ---- */
 
@@ -49,8 +53,14 @@ bool rwi_gl_swap(const rwi_gl_context *c); /* shows what was drawn */
  * that is not wanted (`share`) or not possible; the texture is all right even so. */
 void *rwi_gl_image(const rwi_gl_context *c, unsigned texture, int w, int h, bool share);
 void rwi_gl_image_free(const rwi_gl_context *c, void *image);
-/* For another texture that is bound: becomes the image. */
+/* For another texture that is bound: becomes the image. On Windows the texture with the image is
+ * bound instead, because the contexts of a window share all textures. */
 bool rwi_gl_use_image(void *image);
+#ifdef _WIN32
+#define RWI_GL_SHARES 1
+#else
+#define RWI_GL_SHARES 0
+#endif
 
 /* Makes another context wait (on the GPU) until everything that was drawn before is there. */
 void *rwi_gl_fence(const rwi_gl_context *c);

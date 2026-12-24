@@ -18,6 +18,7 @@
 #define RAZORWINGS_HOST_H
 
 #include <razorwings/component.h>
+#include <razorwings/window.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -40,9 +41,16 @@ typedef struct rw_clipboard {
 /* Without this call, copy and paste work within the UI only. */
 void rw_ui_set_clipboard(rw_ui *ui, rw_clipboard clipboard);
 
-/* Allows effects (rw_draw_effect) to use the GPU; app.h does. Off by default, because it changes
- * the current OpenGL context of the thread. Call it before the first update. */
+/* Whether the GPU may be used. The picture is the same without it.
+ *
+ * With app.h this is on, and the GPU does everything if there is one. It can be changed at any time
+ * and is the same for all windows; in rw_app.on_start it comes before the first picture.
+ *
+ * If you paint into your own memory, only effects (rw_draw_effect) can use the GPU. Then it is off,
+ * because it changes the current OpenGL context of the thread. */
 void rw_ui_set_gpu(rw_ui *ui, bool on);
+/* Whether the GPU paints the window now. */
+bool rw_ui_uses_gpu(const rw_ui *ui);
 
 /* Events are queued and handled in order by rw_ui_update. */
 void rw_ui_pointer_move(rw_ui *ui, int x, int y);
@@ -98,6 +106,24 @@ rw_rect rw_ui_get_caret(const rw_ui *ui);   /* text cursor; empty if there is no
 /* Text around the cursor, up to about 1000 bytes in each direction, without the composition. "" if
  * the field does not tell. Valid until the next update. */
 const char *rw_ui_get_surrounding(const rw_ui *ui, int *caret, int *anchor);
+
+/* ---- The window; see window.h. All of this is optional ---- */
+
+/* The user wants to close it. After the next update rw_ui_should_quit tells whether it may be. */
+void rw_ui_request_close(rw_ui *ui);
+/* What the view wants, to be looked at after an update. Title and icon are NULL if it has never
+ * said anything. */
+const char *rw_ui_get_title(const rw_ui *ui);
+const rw_image *rw_ui_get_icon(const rw_ui *ui);
+bool rw_ui_wants_fullscreen(const rw_ui *ui);
+/* Tells how it is now. */
+void rw_ui_set_fullscreen(rw_ui *ui, bool on);
+
+/* The host can show file dialogs. rw_ui_file_request then returns one that the view wants, once, or
+ * NULL. When it is over, tell what was chosen: names that end with 0 each, or size 0. */
+void rw_ui_set_file_dialogs(rw_ui *ui, bool on);
+const rw_file_opts *rw_ui_file_request(rw_ui *ui);
+void rw_ui_files_chosen(rw_ui *ui, const char *paths, size_t size);
 
 /* ---- Updating ---- */
 

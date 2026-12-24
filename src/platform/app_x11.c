@@ -29,8 +29,10 @@ int rwi_run_x11(const rw_app *app) { /* built without the X11 headers */
 #include <X11/keysym.h>
 
 #include <dlfcn.h>
+#include <errno.h>
 #include <locale.h>
 #include <poll.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -38,6 +40,7 @@ int rwi_run_x11(const rw_app *app) { /* built without the X11 headers */
 #define PASTE_TIMEOUT_MS 500
 #define CURSORS (RW_CURSOR_FORBIDDEN + 1)
 #define XDND_VERSION 5
+#define DIALOGS 8 /* open at the same time, that can wake us */
 
 /* Functions used, without their X prefix. */
 #define X11_FUNCTIONS(F)                                                                           \
@@ -50,6 +53,8 @@ int rwi_run_x11(const rw_app *app) { /* built without the X11 headers */
   F(ChangeProperty)                                                                                \
   F(SetWMNormalHints)                                                                              \
   F(SetClassHint)                                                                                  \
+  F(SetTransientForHint)                                                                           \
+  F(DeleteProperty)                                                                                \
   F(MapWindow)                                                                                     \
   F(InternAtom)                                                                                    \
   F(SetWMProtocols)                                                                                \
@@ -96,39 +101,90 @@ typedef struct x11_api {
 #undef F
 } x11_api;
 
-/* Messages of the drag and drop protocol, and more of its names. */
-enum { ENTER, POSITION, STATUS, LEAVE, DROP, FINISHED, SELECTION, COPY, TYPE_LIST, AWARE, ATOMS };
-static const char *const atom_names[ATOMS] = {
-    "XdndEnter",    "XdndPosition",  "XdndStatus",     "XdndLeave",    "XdndDrop",
-    "XdndFinished", "XdndSelection", "XdndActionCopy", "XdndTypeList", "XdndAware"};
+/* Messages of the drag and drop protocol, and more names. */
+enum {
+  ENTER,
+  POSITION,
+  STATUS,
+  LEAVE,
+  DROP,
+  FINISHED,
+  SELECTION,
+  COPY,
+  TYPE_LIST,
+  AWARE,
+  WM_NAME, /* from here on for the window manager */
+  WM_ICON,
+  WM_STATE,
+  WM_FULLSCREEN,
+  WM_MODAL,
+  WM_TYPE,
+  WM_DIALOG,
+  WM_PID,
+  ATOMS
+};
+static const char *const atom_names[ATOMS] = {"XdndEnter",
+                                              "XdndPosition",
+                                              "XdndStatus",
+                                              "XdndLeave",
+                                              "XdndDrop",
+                                              "XdndFinished",
+                                              "XdndSelection",
+                                              "XdndActionCopy",
+                                              "XdndTypeList",
+                                              "XdndAware",
+                                              "_NET_WM_NAME",
+                                              "_NET_WM_ICON",
+                                              "_NET_WM_STATE",
+                                              "_NET_WM_STATE_FULLSCREEN",
+                                              "_NET_WM_STATE_MODAL",
+                                              "_NET_WM_WINDOW_TYPE",
+                                              "_NET_WM_WINDOW_TYPE_DIALOG",
+                                              "_NET_WM_PID"};
 
 typedef struct x11 {
-  rwi_shell shell;
   x11_api api;
   int wake; /* see rwi_wake_open */
   Display *dpy;
-  Window win;
-  int screen, width, height;
+  int screen;
   float scale;
   XIM im;
+  Cursor cursors[CURSORS]; /* by rw_cursor */
+  Atom wm_delete, clipboard, targets, utf8, transfer, uri_list, atoms[ATOMS];
+  char *owned; /* clipboard text we offer to other programs, NULL if we are not the owner */
+  struct x11_window *main; /* the first of the list that begins with its shell */
+} x11;
+
+typedef struct x11_window {
+  rwi_shell shell;
+  x11 *x;
+  Window win;
+  int width, height;
+  bool mapped;
   XIC ic;
   XPoint spot; /* where the input method shows its candidates */
   XIMCallback composing[4];
   wchar_t composition[256]; /* text that the input method is composing */
   int composition_len;
-  uint32_t text_session;   /* that the input method knows about */
-  Cursor cursors[CURSORS]; /* by rw_cursor */
+  uint32_t text_session; /* that the input method knows about */
   rw_cursor cursor;
-  Atom wm_delete, clipboard, targets, utf8, transfer, uri_list, atoms[ATOMS];
-  char *owned;     /* clipboard text we offer to other programs, NULL if we are not the owner */
   rw_rect exposed; /* part of the window that has lost its content */
+  rwi_dialog *dialog;
   /* What another program drags over the window */
   Window drag_source;
   Atom drag_type; /* in which we want to have it, or None */
   int drag_x, drag_y;
   bool drag_asks; /* it is waiting for an answer */
-  bool running;
-} x11;
+} x11_window;
+
+static x11_window *next_window(const x11_window *w) { return (x11_window *)(void *)w->shell.next; }
+
+static x11_window *window_of(const x11 *x, Window win) {
+  x11_window *w = x->main;
+  while (w && w->win != win)
+    w = next_window(w);
+  return w;
+}
 
 static bool load(x11_api *api) {
   api->lib = dlopen("libX11.so.6", RTLD_LAZY);
@@ -157,8 +213,8 @@ static bool clipboard_write(void *ctx, const char *text) {
   x11 *x = ctx;
   free(x->owned);
   x->owned = strdup(text);
-  x->api.SetSelectionOwner(x->dpy, x->clipboard, x->win, CurrentTime);
-  return x->owned && x->api.GetSelectionOwner(x->dpy, x->clipboard) == x->win;
+  x->api.SetSelectionOwner(x->dpy, x->clipboard, x->main->win, CurrentTime);
+  return x->owned && x->api.GetSelectionOwner(x->dpy, x->clipboard) == x->main->win;
 }
 
 /* Another program asks for our clipboard text. */
@@ -200,9 +256,9 @@ static char *fetch(x11 *x, Atom selection, Atom as, Time time) {
 
   if (x->api.GetSelectionOwner(x->dpy, selection) == None)
     return NULL;
-  x->api.ConvertSelection(x->dpy, selection, as, x->transfer, x->win, time);
+  x->api.ConvertSelection(x->dpy, selection, as, x->transfer, x->main->win, time);
   x->api.Flush(x->dpy);
-  while (!x->api.CheckTypedWindowEvent(x->dpy, x->win, SelectionNotify, &e)) {
+  while (!x->api.CheckTypedWindowEvent(x->dpy, x->main->win, SelectionNotify, &e)) {
     struct pollfd fd = {ConnectionNumber(x->dpy), POLLIN, 0};
     if (rwi_now_ms() >= deadline)
       return NULL;
@@ -210,8 +266,8 @@ static char *fetch(x11 *x, Atom selection, Atom as, Time time) {
   }
   if (e.xselection.property == None)
     return NULL;
-  if (x->api.GetWindowProperty(x->dpy, x->win, x->transfer, 0, 0x1fffffff, True, AnyPropertyType,
-                               &type, &format, &count, &rest, &data) == Success &&
+  if (x->api.GetWindowProperty(x->dpy, x->main->win, x->transfer, 0, 0x1fffffff, True,
+                               AnyPropertyType, &type, &format, &count, &rest, &data) == Success &&
       data && format == 8)
     text = strndup((const char *)data, count);
   if (data)
@@ -226,94 +282,99 @@ static char *clipboard_read(void *ctx) {
 
 /* ---- Drag and drop: what other programs drag over the window ---- */
 
-static void drag_reply(x11 *x, int message, long flags, bool accepted) {
+static void drag_reply(x11_window *w, int message, long flags, bool accepted) {
+  x11 *x = w->x;
   XErrorHandler previous = x->api.SetErrorHandler(ignore_error); /* it may be gone already */
   XEvent e;
   memset(&e, 0, sizeof(e));
   e.xclient.type = ClientMessage;
-  e.xclient.window = x->drag_source;
+  e.xclient.window = w->drag_source;
   e.xclient.message_type = x->atoms[message];
   e.xclient.format = 32;
-  e.xclient.data.l[0] = (long)x->win;
+  e.xclient.data.l[0] = (long)w->win;
   e.xclient.data.l[1] = flags | (accepted ? 1 : 0);
   e.xclient.data.l[message == STATUS ? 4 : 2] = accepted ? (long)x->atoms[COPY] : None;
-  x->api.SendEvent(x->dpy, x->drag_source, False, 0, &e);
+  x->api.SendEvent(x->dpy, w->drag_source, False, 0, &e);
   x->api.Sync(x->dpy, False);
   x->api.SetErrorHandler(previous);
 }
 
 /* Files are better than text. */
-static void drag_offers(x11 *x, Atom type) {
-  if (type == x->uri_list || (type == x->utf8 && x->drag_type == None))
-    x->drag_type = type;
+static void drag_offers(x11_window *w, Atom type) {
+  if (type == w->x->uri_list || (type == w->x->utf8 && w->drag_type == None))
+    w->drag_type = type;
 }
 
-static void drag_enter(x11 *x, const long *data) {
-  x->drag_source = (Window)data[0];
-  x->drag_type = None;
+static void drag_enter(x11_window *w, const long *data) {
+  x11 *x = w->x;
+  w->drag_source = (Window)data[0];
+  w->drag_type = None;
   if (data[1] & 1) { /* too many for the message */
     XErrorHandler previous = x->api.SetErrorHandler(ignore_error);
     unsigned char *list = NULL;
     unsigned long count = 0, rest = 0;
     Atom type = None;
     int format = 0;
-    if (x->api.GetWindowProperty(x->dpy, x->drag_source, x->atoms[TYPE_LIST], 0, 1024, False,
+    if (x->api.GetWindowProperty(x->dpy, w->drag_source, x->atoms[TYPE_LIST], 0, 1024, False,
                                  XA_ATOM, &type, &format, &count, &rest, &list) == Success &&
         list && format == 32) {
       for (unsigned long i = 0; i < count; ++i)
-        drag_offers(x, ((const Atom *)(void *)list)[i]);
+        drag_offers(w, ((const Atom *)(void *)list)[i]);
     }
     if (list)
       x->api.Free(list);
     x->api.SetErrorHandler(previous);
   } else {
     for (int i = 2; i < 5; ++i)
-      drag_offers(x, (Atom)data[i]);
+      drag_offers(w, (Atom)data[i]);
   }
 }
 
-static const char *drag_name(const x11 *x) {
-  return x->drag_type == x->uri_list ? RW_DRAG_FILES : RW_DRAG_TEXT;
+static const char *drag_name(const x11_window *w) {
+  return w->drag_type == w->x->uri_list ? RW_DRAG_FILES : RW_DRAG_TEXT;
 }
 
-static void drag_position(x11 *x, const long *data) {
+static void drag_position(x11_window *w, const long *data) {
+  x11 *x = w->x;
   Window child;
-  x->api.TranslateCoordinates(x->dpy, RootWindow(x->dpy, x->screen), x->win,
-                              (int)(data[2] >> 16 & 0xffff), (int)(data[2] & 0xffff), &x->drag_x,
-                              &x->drag_y, &child);
-  x->drag_asks = true; /* answered when the view has run */
-  if (x->drag_type != None)
-    rw_ui_drag_over(x->shell.ui, drag_name(x), x->drag_x, x->drag_y);
+  x->api.TranslateCoordinates(x->dpy, RootWindow(x->dpy, x->screen), w->win,
+                              (int)(data[2] >> 16 & 0xffff), (int)(data[2] & 0xffff), &w->drag_x,
+                              &w->drag_y, &child);
+  w->drag_asks = true; /* answered when the view has run */
+  if (w->drag_type != None)
+    rw_ui_drag_over(w->shell.ui, drag_name(w), w->drag_x, w->drag_y);
 }
 
-static void drag_drop(x11 *x, const long *data) {
-  bool accepted = rw_ui_drag_accepted(x->shell.ui);
-  char *text = accepted ? fetch(x, x->atoms[SELECTION], x->drag_type, (Time)data[2]) : NULL;
+static void drag_drop(x11_window *w, const long *data) {
+  x11 *x = w->x;
+  bool accepted = rw_ui_drag_accepted(w->shell.ui);
+  char *text = accepted ? fetch(x, x->atoms[SELECTION], w->drag_type, (Time)data[2]) : NULL;
   if (text)
-    rw_ui_drag_drop(x->shell.ui, drag_name(x), x->drag_x, x->drag_y, text,
-                    x->drag_type == x->uri_list ? rwi_files_of_uris(text) : strlen(text));
+    rw_ui_drag_drop(w->shell.ui, drag_name(w), w->drag_x, w->drag_y, text,
+                    w->drag_type == x->uri_list ? rwi_files_of_uris(text) : strlen(text));
   else
-    rw_ui_drag_leave(x->shell.ui);
+    rw_ui_drag_leave(w->shell.ui);
   free(text);
-  drag_reply(x, FINISHED, 0, text != NULL);
-  x->drag_source = None;
+  drag_reply(w, FINISHED, 0, text != NULL);
+  w->drag_source = None;
 }
 
-static void client_message(x11 *x, const XClientMessageEvent *e) {
+static void client_message(x11_window *w, const XClientMessageEvent *e) {
+  const x11 *x = w->x;
   const long *data = e->data.l;
   if (e->message_type == x->atoms[ENTER])
-    drag_enter(x, data);
+    drag_enter(w, data);
   else if ((Atom)data[0] == x->wm_delete)
-    x->running = false;
-  else if (x->drag_source == None || (Window)data[0] != x->drag_source)
+    rw_ui_request_close(w->shell.ui);
+  else if (w->drag_source == None || (Window)data[0] != w->drag_source)
     return;
   else if (e->message_type == x->atoms[POSITION])
-    drag_position(x, data);
+    drag_position(w, data);
   else if (e->message_type == x->atoms[DROP])
-    drag_drop(x, data);
+    drag_drop(w, data);
   else if (e->message_type == x->atoms[LEAVE]) {
-    rw_ui_drag_leave(x->shell.ui);
-    x->drag_source = None;
+    rw_ui_drag_leave(w->shell.ui);
+    w->drag_source = None;
   }
 }
 
@@ -322,11 +383,11 @@ static void client_message(x11 *x, const XClientMessageEvent *e) {
 static int smaller(int a, int b) { return a < b ? a : b; }
 
 /* Shows the composition. The text cursor is before character `caret`. */
-static void show_composition(x11 *x, int caret) {
-  char text[4 * sizeof(x->composition) / sizeof(x->composition[0]) + 1u];
+static void show_composition(x11_window *w, int caret) {
+  char text[4 * sizeof(w->composition) / sizeof(w->composition[0]) + 1u];
   int n = 0, cursor = 0;
-  for (int i = 0; i < x->composition_len; ++i) {
-    uint32_t c = (uint32_t)x->composition[i];
+  for (int i = 0; i < w->composition_len; ++i) {
+    uint32_t c = (uint32_t)w->composition[i];
     if (i == caret)
       cursor = n;
     if (c < 0x80u) {
@@ -341,57 +402,58 @@ static void show_composition(x11 *x, int caret) {
     text[n++] = (char)(0x80u | (c & 0x3fu));
   }
   text[n] = '\0';
-  rw_ui_compose(x->shell.ui, text, caret >= x->composition_len ? n : cursor);
+  rw_ui_compose(w->shell.ui, text, caret >= w->composition_len ? n : cursor);
 }
 
 static int composing_starts(XIC ic, XPointer data, XPointer unused) {
   (void)ic;
   (void)unused;
-  ((x11 *)(void *)data)->composition_len = 0;
+  ((x11_window *)(void *)data)->composition_len = 0;
   return -1; /* any length */
 }
 
 static void composing_ends(XIC ic, XPointer data, XPointer unused) {
   (void)composing_starts(ic, data, unused);
-  show_composition((x11 *)(void *)data, 0);
+  show_composition((x11_window *)(void *)data, 0);
 }
 
 /* Replaces a part of the composition. */
 static void composing_changes(XIC ic, XPointer data, XPointer call) {
-  x11 *x = (x11 *)(void *)data;
+  x11_window *w = (x11_window *)(void *)data;
   const XIMPreeditDrawCallbackStruct *change = (const XIMPreeditDrawCallbackStruct *)(void *)call;
-  const int most = (int)(sizeof(x->composition) / sizeof(x->composition[0]));
-  int first = smaller(change->chg_first, x->composition_len);
-  int end = smaller(first + change->chg_length, x->composition_len), n = 0;
+  const int most = (int)(sizeof(w->composition) / sizeof(w->composition[0]));
+  int first = smaller(change->chg_first, w->composition_len);
+  int end = smaller(first + change->chg_length, w->composition_len), n = 0;
   wchar_t added[256];
 
   (void)ic;
   if (change->text && !change->text->string.multi_byte)
     return; /* only looks different */
   if (change->text) {
-    n = smaller(change->text->length, most - (x->composition_len - (end - first)));
+    n = smaller(change->text->length, most - (w->composition_len - (end - first)));
     if (change->text->encoding_is_wchar)
       memcpy(added, change->text->string.wide_char, (size_t)n * sizeof(wchar_t));
     else
       n = (int)mbstowcs(added, change->text->string.multi_byte, (size_t)n);
     n = n > 0 ? n : 0;
   }
-  memmove(x->composition + first + n, x->composition + end,
-          (size_t)(x->composition_len - end) * sizeof(wchar_t));
-  memcpy(x->composition + first, added, (size_t)n * sizeof(wchar_t));
-  x->composition_len += n - (end - first);
-  show_composition(x, change->caret);
+  memmove(w->composition + first + n, w->composition + end,
+          (size_t)(w->composition_len - end) * sizeof(wchar_t));
+  memcpy(w->composition + first, added, (size_t)n * sizeof(wchar_t));
+  w->composition_len += n - (end - first);
+  show_composition(w, change->caret);
 }
 
 static void composing_moves(XIC ic, XPointer data, XPointer call) {
   XIMPreeditCaretCallbackStruct *move = (XIMPreeditCaretCallbackStruct *)(void *)call;
   (void)ic;
   if (move->direction == XIMAbsolutePosition)
-    show_composition((x11 *)(void *)data, move->position);
+    show_composition((x11_window *)(void *)data, move->position);
 }
 
 /* Optional. Prefers to show the composition in the text field rather than in a window. */
-static void open_input_method(x11 *x) {
+static void open_input_method(x11_window *w) {
+  x11 *x = w->x;
   const XIMStyle preferred[] = {XIMPreeditCallbacks | XIMStatusNothing,
                                 XIMPreeditNothing | XIMStatusNothing};
   const XIMProc handlers[4] = {(XIMProc)(void (*)(void))composing_starts, (XIMProc)composing_ends,
@@ -399,21 +461,23 @@ static void open_input_method(x11 *x) {
   XIMStyles *offered = NULL;
   XVaNestedList list;
 
-  x->api.SetLocaleModifiers("");
-  x->im = x->api.OpenIM(x->dpy, NULL, NULL, NULL);
+  if (!x->im) {
+    x->api.SetLocaleModifiers("");
+    x->im = x->api.OpenIM(x->dpy, NULL, NULL, NULL);
+  }
   if (!x->im || x->api.GetIMValues(x->im, XNQueryInputStyle, &offered, (void *)NULL) || !offered)
     return;
   for (int i = 0; i < 4; ++i)
-    x->composing[i] = (XIMCallback){(XPointer)x, handlers[i]};
+    w->composing[i] = (XIMCallback){(XPointer)w, handlers[i]};
   list =
-      x->api.VaCreateNestedList(0, XNPreeditStartCallback, &x->composing[0], XNPreeditDoneCallback,
-                                &x->composing[1], XNPreeditDrawCallback, &x->composing[2],
-                                XNPreeditCaretCallback, &x->composing[3], (void *)NULL);
-  for (int i = 0; i < 2 && !x->ic; ++i) {
-    for (int k = 0; k < offered->count_styles && !x->ic; ++k) {
+      x->api.VaCreateNestedList(0, XNPreeditStartCallback, &w->composing[0], XNPreeditDoneCallback,
+                                &w->composing[1], XNPreeditDrawCallback, &w->composing[2],
+                                XNPreeditCaretCallback, &w->composing[3], (void *)NULL);
+  for (int i = 0; i < 2 && !w->ic; ++i) {
+    for (int k = 0; k < offered->count_styles && !w->ic; ++k) {
       if (offered->supported_styles[k] == preferred[i])
-        x->ic = x->api.CreateIC(x->im, XNInputStyle, preferred[i], XNClientWindow, x->win,
-                                XNFocusWindow, x->win, i == 0 ? XNPreeditAttributes : NULL, list,
+        w->ic = x->api.CreateIC(x->im, XNInputStyle, preferred[i], XNClientWindow, w->win,
+                                XNFocusWindow, w->win, i == 0 ? XNPreeditAttributes : NULL, list,
                                 (void *)NULL);
     }
   }
@@ -422,31 +486,32 @@ static void open_input_method(x11 *x) {
 }
 
 /* Input methods get keys only while there is something to type into, and no passwords. */
-static bool wants_input_method(const x11 *x) {
-  unsigned flags = rw_ui_text_flags(x->shell.ui);
+static bool wants_input_method(const x11_window *w) {
+  unsigned flags = rw_ui_text_flags(w->shell.ui);
   return (flags & RW_TEXT_INPUT) && !(flags & RW_TEXT_SECRET);
 }
 
-static void update_input_method(x11 *x) {
-  uint32_t session = rw_ui_text_session(x->shell.ui);
-  rw_rect caret = rwi_shell_caret(&x->shell);
+static void update_input_method(x11_window *w) {
+  x11 *x = w->x;
+  uint32_t session = rw_ui_text_session(w->shell.ui);
+  rw_rect caret = rwi_shell_caret(&w->shell);
   XPoint spot = {(short)caret.x, (short)(caret.y + caret.h)};
   XVaNestedList list;
 
-  if (!x->ic)
+  if (!w->ic)
     return;
-  if (session != x->text_session) { /* another field: what was being composed is lost */
-    char *rest = x->api.utf8ResetIC(x->ic);
+  if (session != w->text_session) { /* another field: what was being composed is lost */
+    char *rest = x->api.utf8ResetIC(w->ic);
     if (rest)
       x->api.Free(rest);
-    x->composition_len = 0;
-    x->text_session = session;
+    w->composition_len = 0;
+    w->text_session = session;
   }
-  if (caret.h == 0 || (spot.x == x->spot.x && spot.y == x->spot.y))
+  if (caret.h == 0 || (spot.x == w->spot.x && spot.y == w->spot.y))
     return;
-  x->spot = spot;
+  w->spot = spot;
   list = x->api.VaCreateNestedList(0, XNSpotLocation, &spot, (void *)NULL);
-  x->api.SetICValues(x->ic, XNPreeditAttributes, list, (void *)NULL);
+  x->api.SetICValues(w->ic, XNPreeditAttributes, list, (void *)NULL);
   x->api.Free(list);
 }
 
@@ -483,76 +548,208 @@ static bool connect_display(x11 *x) {
   return depth == 24 || depth == 32;
 }
 
-static void open_window(x11 *x) {
+/* What does not change, for all windows. */
+static void prepare(x11 *x) {
   static const unsigned shapes[CURSORS] = {
       XC_left_ptr,          XC_hand2, XC_xterm, XC_sb_h_double_arrow,
       XC_sb_v_double_arrow, XC_fleur, XC_fleur, XC_circle};
-  const Atom version = XDND_VERSION;
-  const rw_app *app = &x->shell.app;
-  rw_color bg = rw_get_theme(x->shell.ui)->background & 0xffffffu;
-  XSizeHints hints;
-  XClassHint class_hint = {(char *)app->title, (char *)app->title};
-  int screen_w, screen_h;
-  long events = ExposureMask | StructureNotifyMask | KeyPressMask | ButtonPressMask |
-                ButtonReleaseMask | PointerMotionMask | LeaveWindowMask | FocusChangeMask |
-                KeyReleaseMask;
-
   x->scale = detect_scale(x);
-  screen_w = DisplayWidth(x->dpy, x->screen);
-  screen_h = DisplayHeight(x->dpy, x->screen);
-  x->width = (int)((float)app->width * x->scale);
-  x->height = (int)((float)app->height * x->scale);
-  x->width = x->width < screen_w * 9 / 10 ? x->width : screen_w * 9 / 10;
-  x->height = x->height < screen_h * 9 / 10 ? x->height : screen_h * 9 / 10;
-  x->win = x->api.CreateSimpleWindow(x->dpy, RootWindow(x->dpy, x->screen), 0, 0,
-                                     (unsigned)x->width, (unsigned)x->height, 0, bg, bg);
-  memset(&hints, 0, sizeof(hints));
-  hints.flags = PMinSize;
-  hints.min_width = (int)((float)app->min_width * x->scale);
-  hints.min_height = (int)((float)app->min_height * x->scale);
-  x->api.SetWMNormalHints(x->dpy, x->win, &hints);
-  x->api.SetClassHint(x->dpy, x->win, &class_hint);
-
   x->wm_delete = x->api.InternAtom(x->dpy, "WM_DELETE_WINDOW", False);
   x->clipboard = x->api.InternAtom(x->dpy, "CLIPBOARD", False);
   x->targets = x->api.InternAtom(x->dpy, "TARGETS", False);
   x->utf8 = x->api.InternAtom(x->dpy, "UTF8_STRING", False);
   x->transfer = x->api.InternAtom(x->dpy, "RAZORWINGS_PASTE", False);
-  x->api.StoreName(x->dpy, x->win, app->title);
-  x->api.ChangeProperty(x->dpy, x->win, x->api.InternAtom(x->dpy, "_NET_WM_NAME", False), x->utf8,
-                        8, PropModeReplace, (const unsigned char *)app->title,
-                        (int)strlen(app->title));
-  x->api.SetWMProtocols(x->dpy, x->win, &x->wm_delete, 1);
+  x->uri_list = x->api.InternAtom(x->dpy, "text/uri-list", False);
   for (int i = 0; i < ATOMS; ++i)
     x->atoms[i] = x->api.InternAtom(x->dpy, atom_names[i], False);
-  x->uri_list = x->api.InternAtom(x->dpy, "text/uri-list", False);
-  x->api.ChangeProperty(x->dpy, x->win, x->atoms[AWARE], XA_ATOM, 32, PropModeReplace,
-                        (const unsigned char *)&version, 1);
   for (int i = 0; i < CURSORS; ++i)
     x->cursors[i] = x->api.CreateFontCursor(x->dpy, shapes[i]);
-
-  open_input_method(x);
-  if (x->ic) {
-    long wanted = 0;
-    x->api.GetICValues(x->ic, XNFilterEvents, &wanted, (void *)NULL);
-    events |= wanted;
-  }
   /* A key that repeats does not go up in between. */
   x->api.kbSetDetectableAutoRepeat(x->dpy, True, NULL);
-  x->api.SelectInput(x->dpy, x->win, events);
-  x->api.MapWindow(x->dpy, x->win);
 }
 
-static void close_window(x11 *x) {
-  if (x->dpy) {
-    if (x->ic)
-      x->api.DestroyIC(x->ic);
-    if (x->im)
-      x->api.CloseIM(x->im);
-    if (x->win)
-      x->api.DestroyWindow(x->dpy, x->win);
-    x->api.CloseDisplay(x->dpy);
+static void set_atoms(x11_window *w, int property, const Atom *value, int count) {
+  w->x->api.ChangeProperty(w->x->dpy, w->win, w->x->atoms[property], XA_ATOM, 32, PropModeReplace,
+                           (const unsigned char *)value, count);
+}
+
+static void set_title(void *ctx, rwi_shell *s, const char *title) {
+  const x11 *x = ctx;
+  const x11_window *w = (x11_window *)(void *)s;
+  x->api.StoreName(x->dpy, w->win, title);
+  x->api.ChangeProperty(x->dpy, w->win, x->atoms[WM_NAME], x->utf8, 8, PropModeReplace,
+                        (const unsigned char *)title, (int)strlen(title));
+}
+
+static void set_icon(void *ctx, rwi_shell *s, const rw_image *icon) {
+  static const int sizes[] = {16, 32, 48, 128};
+  const x11 *x = ctx;
+  const x11_window *w = (x11_window *)(void *)s;
+  uint32_t pixels[128 * 128];
+  unsigned long *all, *to; /* 32 bits each, whatever the size of a long is */
+  size_t count = 0u;
+  if (!icon) {
+    x->api.DeleteProperty(x->dpy, w->win, x->atoms[WM_ICON]);
+    return;
   }
+  for (int i = 0; i < 4; ++i)
+    count += (size_t)(sizes[i] * sizes[i]) + 2u;
+  to = all = malloc(count * sizeof(*all));
+  if (!all)
+    return;
+  for (int i = 0; i < 4; ++i) {
+    rwi_shell_scale_icon(icon, pixels, sizes[i]);
+    *to++ = (unsigned long)sizes[i];
+    *to++ = (unsigned long)sizes[i];
+    for (int k = 0; k < sizes[i] * sizes[i]; ++k)
+      *to++ = pixels[k];
+  }
+  x->api.ChangeProperty(x->dpy, w->win, x->atoms[WM_ICON], XA_CARDINAL, 32, PropModeReplace,
+                        (const unsigned char *)all, (int)count);
+  free(all);
+}
+
+/* The window manager does it. Before the window is shown, it looks at the property. */
+static void set_fullscreen(void *ctx, rwi_shell *s, bool on) {
+  const x11 *x = ctx;
+  x11_window *w = (x11_window *)(void *)s;
+  XEvent e;
+  if (!w->mapped)
+    return;
+  memset(&e, 0, sizeof(e));
+  e.xclient.type = ClientMessage;
+  e.xclient.window = w->win;
+  e.xclient.message_type = x->atoms[WM_STATE];
+  e.xclient.format = 32;
+  e.xclient.data.l[0] = on ? 1 : 0;
+  e.xclient.data.l[1] = (long)x->atoms[WM_FULLSCREEN];
+  e.xclient.data.l[3] = 1; /* from an application */
+  x->api.SendEvent(x->dpy, RootWindow(x->dpy, x->screen), False,
+                   SubstructureNotifyMask | SubstructureRedirectMask, &e);
+}
+
+/* The state of the window has changed. */
+static void read_state(x11_window *w) {
+  x11 *x = w->x;
+  unsigned char *list = NULL;
+  unsigned long count = 0, rest = 0;
+  Atom type = None;
+  int format = 0;
+  bool fullscreen = false;
+  if (x->api.GetWindowProperty(x->dpy, w->win, x->atoms[WM_STATE], 0, 64, False, XA_ATOM, &type,
+                               &format, &count, &rest, &list) == Success &&
+      list && format == 32) {
+    for (unsigned long i = 0; i < count; ++i)
+      fullscreen = fullscreen || ((const Atom *)(void *)list)[i] == x->atoms[WM_FULLSCREEN];
+  }
+  if (list)
+    x->api.Free(list);
+  rwi_shell_fullscreen(&w->shell, fullscreen);
+}
+
+static void ask_files(void *ctx, rwi_shell *s, const rw_file_opts *opts) {
+  x11_window *w = (x11_window *)(void *)s;
+  char parent[32];
+  (void)ctx;
+  snprintf(parent, sizeof(parent), "x11:%lx", w->win);
+  w->dialog = rwi_dialog_open(opts, parent);
+  if (!w->dialog)
+    rw_ui_files_chosen(s->ui, NULL, 0u);
+}
+
+static rwi_shell *open_window(void *ctx, const rw_app *app, rwi_shell *owner, bool modal);
+static void close_window(void *ctx, rwi_shell *s);
+
+static const rwi_platform platform = {.open = open_window,
+                                      .close = close_window,
+                                      .set_title = set_title,
+                                      .set_icon = set_icon,
+                                      .set_fullscreen = set_fullscreen,
+                                      .ask_files = ask_files};
+
+static rwi_shell *open_window(void *ctx, const rw_app *given, rwi_shell *owner, bool modal) {
+  x11 *x = ctx;
+  x11_window *w = calloc(1u, sizeof(*w));
+  const rw_clipboard clipboard = {x, clipboard_write, clipboard_read};
+  const Atom version = XDND_VERSION;
+  const long pid = (long)getpid();
+  const rw_app *app;
+  Atom states[2];
+  int state_count = 0;
+  rw_color bg;
+  XSizeHints hints;
+  XClassHint class_hint;
+  int screen_w = DisplayWidth(x->dpy, x->screen), screen_h = DisplayHeight(x->dpy, x->screen);
+  long events = ExposureMask | StructureNotifyMask | KeyPressMask | ButtonPressMask |
+                ButtonReleaseMask | PointerMotionMask | LeaveWindowMask | FocusChangeMask |
+                KeyReleaseMask | PropertyChangeMask;
+
+  if (!w)
+    return NULL;
+  w->x = x;
+  rwi_shell_start(&w->shell, given, owner, &platform, x, rwi_wake, &x->wake);
+  rw_ui_set_clipboard(w->shell.ui, clipboard);
+  if (!owner)
+    x->main = w;
+  app = &w->shell.app;
+  bg = rw_get_theme(w->shell.ui)->background & 0xffffffu;
+  w->width = smaller((int)((float)app->width * x->scale), screen_w * 9 / 10);
+  w->height = smaller((int)((float)app->height * x->scale), screen_h * 9 / 10);
+  w->win = x->api.CreateSimpleWindow(x->dpy, RootWindow(x->dpy, x->screen), 0, 0,
+                                     (unsigned)w->width, (unsigned)w->height, 0, bg, bg);
+  memset(&hints, 0, sizeof(hints));
+  hints.flags = PMinSize;
+  hints.min_width = (int)((float)app->min_width * x->scale);
+  hints.min_height = (int)((float)app->min_height * x->scale);
+  x->api.SetWMNormalHints(x->dpy, w->win, &hints);
+  class_hint.res_name = class_hint.res_class = program_invocation_short_name;
+  x->api.SetClassHint(x->dpy, w->win, &class_hint);
+  if (modal) {
+    x->api.SetTransientForHint(x->dpy, w->win, ((x11_window *)(void *)owner)->win);
+    set_atoms(w, WM_TYPE, &x->atoms[WM_DIALOG], 1);
+    states[state_count++] = x->atoms[WM_MODAL];
+  }
+  if (rw_ui_wants_fullscreen(w->shell.ui)) {
+    w->shell.fullscreen = true;
+    states[state_count++] = x->atoms[WM_FULLSCREEN];
+  }
+  if (state_count > 0)
+    set_atoms(w, WM_STATE, states, state_count);
+  set_title(x, &w->shell, w->shell.title);
+  x->api.ChangeProperty(x->dpy, w->win, x->atoms[WM_PID], XA_CARDINAL, 32, PropModeReplace,
+                        (const unsigned char *)&pid, 1);
+  x->api.SetWMProtocols(x->dpy, w->win, &x->wm_delete, 1);
+  x->api.ChangeProperty(x->dpy, w->win, x->atoms[AWARE], XA_ATOM, 32, PropModeReplace,
+                        (const unsigned char *)&version, 1);
+
+  open_input_method(w);
+  if (w->ic) {
+    long wanted = 0;
+    x->api.GetICValues(w->ic, XNFilterEvents, &wanted, (void *)NULL);
+    events |= wanted;
+  }
+  x->api.SelectInput(x->dpy, w->win, events);
+  x->api.MapWindow(x->dpy, w->win);
+  w->mapped = true;
+  return &w->shell;
+}
+
+static void close_window(void *ctx, rwi_shell *s) {
+  const x11 *x = ctx;
+  x11_window *w = (x11_window *)(void *)s;
+  rwi_dialog_close(w->dialog);
+  rwi_shell_stop(&w->shell); /* the GPU still needs the window */
+  if (w->ic)
+    x->api.DestroyIC(w->ic);
+  x->api.DestroyWindow(x->dpy, w->win);
+  free(w);
+}
+
+static void disconnect(x11 *x) {
+  if (x->im)
+    x->api.CloseIM(x->im);
+  if (x->dpy)
+    x->api.CloseDisplay(x->dpy);
   free(x->owned);
   if (x->api.lib)
     dlclose(x->api.lib);
@@ -566,36 +763,38 @@ static unsigned mods_of(unsigned state) {
 }
 
 /* Events come with the state before them, which a key can change by itself. */
-static void update_mods(x11 *x, const XKeyEvent *e, KeySym key) {
+static void update_mods(x11_window *w, const XKeyEvent *e, KeySym key) {
   unsigned mods = mods_of(e->state);
   unsigned own = key == XK_Shift_L || key == XK_Shift_R       ? RW_MOD_SHIFT
                  : key == XK_Control_L || key == XK_Control_R ? RW_MOD_CTRL
                  : key == XK_Alt_L || key == XK_Alt_R         ? RW_MOD_ALT
                                                               : 0u;
-  rw_ui_mods(x->shell.ui, e->type == KeyPress ? mods | own : mods & ~own);
+  rw_ui_mods(w->shell.ui, e->type == KeyPress ? mods | own : mods & ~own);
 }
 
-static void key_release(x11 *x, XKeyEvent *e) {
+static void key_release(x11_window *w, XKeyEvent *e) {
+  const x11 *x = w->x;
   char text[8];
   KeySym ks = 0;
   (void)x->api.LookupString(e, text, (int)sizeof(text), &ks, NULL);
-  update_mods(x, e, ks);
-  rwi_shell_key_up(&x->shell, e->keycode);
+  update_mods(w, e, ks);
+  rwi_shell_key_up(&w->shell, e->keycode);
 }
 
-static void key_press(x11 *x, XKeyEvent *e) {
+static void key_press(x11_window *w, XKeyEvent *e) {
+  const x11 *x = w->x;
   char buffer[128], *text = buffer;
   KeySym ks = 0;
   int n, key;
   unsigned mods = mods_of(e->state);
-  if (x->ic) {
+  if (w->ic) {
     Status status;
-    n = x->api.utf8LookupString(x->ic, e, text, (int)sizeof(buffer) - 1, &ks, &status);
+    n = x->api.utf8LookupString(w->ic, e, text, (int)sizeof(buffer) - 1, &ks, &status);
     if (status == XBufferOverflow) { /* a whole sentence; n is its length */
       text = malloc((size_t)n + 1u);
       if (!text)
         return;
-      n = x->api.utf8LookupString(x->ic, e, text, n, &ks, &status);
+      n = x->api.utf8LookupString(w->ic, e, text, n, &ks, &status);
     }
   } else {
     n = x->api.LookupString(e, text, (int)sizeof(buffer) - 1, &ks, NULL);
@@ -606,15 +805,15 @@ static void key_press(x11 *x, XKeyEvent *e) {
       n = 2;
     }
   }
-  update_mods(x, e, ks);
+  update_mods(w, e, ks);
   key = rwi_key_of_symbol(ks);
   if (e->keycode != 0u) /* otherwise it is text from an input method */
-    rwi_shell_key_down(&x->shell, e->keycode, key);
+    rwi_shell_key_down(&w->shell, e->keycode, key);
   if (key != RW_KEY_NONE)
-    rw_ui_key(x->shell.ui, key, mods);
+    rw_ui_key(w->shell.ui, key, mods);
   if (n > 0 && !(mods & (RW_MOD_CTRL | RW_MOD_ALT))) {
     text[n] = '\0';
-    rw_ui_text(x->shell.ui, text);
+    rw_ui_text(w->shell.ui, text);
   }
   if (text != buffer)
     free(text);
@@ -627,29 +826,33 @@ static rw_rect unite(rw_rect a, rw_rect b) {
   return a.w <= 0 ? b : (rw_rect){x0, y0, x1 - x0, y1 - y0};
 }
 
-static void handle(x11 *x, XEvent *e) {
+static void handle(x11 *x, x11_window *w, XEvent *e) {
   static const rw_mouse_button buttons[] = {RW_BUTTON_LEFT, RW_BUTTON_MIDDLE, RW_BUTTON_RIGHT};
-  rw_ui *ui = x->shell.ui;
+  rw_ui *ui = w->shell.ui;
   switch (e->type) {
   case Expose:
-    x->exposed = unite(x->exposed,
+    w->exposed = unite(w->exposed,
                        (rw_rect){e->xexpose.x, e->xexpose.y, e->xexpose.width, e->xexpose.height});
     break;
   case ConfigureNotify:
-    x->width = e->xconfigure.width;
-    x->height = e->xconfigure.height;
+    w->width = e->xconfigure.width;
+    w->height = e->xconfigure.height;
     break;
   case ClientMessage:
-    client_message(x, &e->xclient);
+    client_message(w, &e->xclient);
+    break;
+  case PropertyNotify:
+    if (e->xproperty.atom == x->atoms[WM_STATE])
+      read_state(w);
     break;
   case FocusIn:
-    if (x->ic)
-      x->api.SetICFocus(x->ic);
+    if (w->ic)
+      x->api.SetICFocus(w->ic);
     break;
   case FocusOut:
-    if (x->ic)
-      x->api.UnsetICFocus(x->ic);
-    rwi_shell_keys_up(&x->shell);
+    if (w->ic)
+      x->api.UnsetICFocus(w->ic);
+    rwi_shell_keys_up(&w->shell);
     break;
   case SelectionRequest:
     answer_selection_request(x, &e->xselectionrequest);
@@ -679,10 +882,10 @@ static void handle(x11 *x, XEvent *e) {
       rw_ui_button_up(ui, buttons[e->xbutton.button - Button1], e->xbutton.x, e->xbutton.y);
     break;
   case KeyRelease:
-    key_release(x, &e->xkey);
+    key_release(w, &e->xkey);
     break;
   case KeyPress:
-    key_press(x, &e->xkey);
+    key_press(w, &e->xkey);
     break;
   default:
     break;
@@ -695,8 +898,9 @@ static int byte_order(void) {
 }
 
 /* Copies a part of the buffer into the window. */
-static void show(x11 *x, rw_rect r) {
-  const rwi_shell *s = &x->shell;
+static void show(const x11_window *w, rw_rect r) {
+  const x11 *x = w->x;
+  const rwi_shell *s = &w->shell;
   XImage image;
   r = rw_intersect(r, (rw_rect){0, 0, s->width, s->height});
   if (!s->pixels || r.w <= 0 || r.h <= 0)
@@ -711,86 +915,126 @@ static void show(x11 *x, rw_rect r) {
   image.depth = DefaultDepth(x->dpy, x->screen);
   image.bytes_per_line = s->width * 4;
   if (x->api.InitImage(&image))
-    x->api.PutImage(x->dpy, x->win, DefaultGC(x->dpy, x->screen), &image, r.x, r.y, r.x, r.y,
+    x->api.PutImage(x->dpy, w->win, DefaultGC(x->dpy, x->screen), &image, r.x, r.y, r.x, r.y,
                     (unsigned)r.w, (unsigned)r.h);
 }
 
-static void repaint(x11 *x) {
+static void repaint(x11_window *w) {
+  const x11 *x = w->x;
   Visual *visual = DefaultVisual(x->dpy, x->screen);
-  const rwi_native native = {x->dpy, x->win, x->api.VisualIDFromVisual(visual), 0u};
+  const rwi_native native = {x->dpy, w->win, x->api.VisualIDFromVisual(visual), 0u};
   const rw_rect *dirty;
   int n;
-  if (rwi_shell_use_gpu(&x->shell, &native) && rwi_shell_show(&x->shell, 0, x->width, x->height))
-    return;
-  n = rwi_shell_repaint(&x->shell, x->width, x->height,
+  if (rwi_shell_use_gpu(&w->shell, &native)) {
+    if (w->exposed.w > 0)
+      rwi_display_expose(w->shell.display);
+    if (rwi_shell_show(&w->shell, 0, &dirty, &n)) {
+      w->exposed.w = 0;
+      return;
+    }
+  }
+  n = rwi_shell_repaint(&w->shell, w->width, w->height,
                         visual->red_mask == 0xffu ? RW_PIXEL_RGBA : RW_PIXEL_BGRX, &dirty);
   for (int i = 0; i < n; ++i)
-    show(x, dirty[i]);
+    show(w, dirty[i]);
+}
+
+static void update(x11_window *w) {
+  x11 *x = w->x;
+  rw_ui *ui = w->shell.ui;
+  if (rwi_shell_is_over(&w->shell))
+    return;
+  rw_ui_set_viewport(ui, w->width, w->height, x->scale);
+  if (rwi_shell_update(&w->shell, rwi_now_ms()))
+    repaint(w);
+  if (rw_ui_should_quit(ui))
+    return;
+  if (w->drag_asks && w->drag_source != None)
+    drag_reply(w, STATUS, 2, rw_ui_drag_accepted(ui)); /* 2: tell us about every movement */
+  w->drag_asks = false;
+  if (rw_ui_get_cursor(ui) != w->cursor) {
+    w->cursor = rw_ui_get_cursor(ui);
+    x->api.DefineCursor(x->dpy, w->win, x->cursors[w->cursor]);
+  }
+  update_input_method(w);
+  if (w->exposed.w > 0 && w->shell.display)
+    repaint(w);
+  else if (w->exposed.w > 0) /* nothing to paint, it is all in the buffer */
+    show(w, w->exposed);
+  w->exposed.w = 0;
+}
+
+static void update_dialog(x11_window *w) {
+  const char *files;
+  size_t size;
+  if (!w->dialog || !rwi_dialog_poll(w->dialog, &files, &size))
+    return;
+  rw_ui_files_chosen(w->shell.ui, files, size);
+  rwi_dialog_close(w->dialog);
+  w->dialog = NULL;
+}
+
+/* Sleeps for as long as nothing happens. */
+static void wait_for_events(x11 *x) {
+  struct pollfd fds[2 + DIALOGS] = {{ConnectionNumber(x->dpy), POLLIN, 0}, {x->wake, POLLIN, 0}};
+  nfds_t count = 2u;
+  int delay = -1;
+  for (x11_window *w = x->main; w; w = next_window(w)) {
+    int d = rwi_shell_delay(&w->shell, rwi_now_ms());
+    delay = delay < 0 || (d >= 0 && d < delay) ? d : delay;
+    if (w->dialog && count < 2u + DIALOGS)
+      fds[count++] = (struct pollfd){rwi_dialog_fd(w->dialog), POLLIN, 0};
+  }
+  (void)poll(fds, count, delay);
 }
 
 static void loop(x11 *x) {
-  rw_ui *ui = x->shell.ui;
-  x->running = true;
-  while (x->running) {
-    while (x->running && x->api.Pending(x->dpy) > 0) {
+  for (;;) {
+    while (x->api.Pending(x->dpy) > 0) {
       XEvent e;
+      x11_window *w;
       x->api.NextEvent(x->dpy, &e);
-      if (((e.type == KeyPress || e.type == KeyRelease) && !wants_input_method(x)) ||
-          !x->api.FilterEvent(&e, None))
-        handle(x, &e);
+      w = window_of(x, e.xany.window);
+      if (((e.type == KeyPress || e.type == KeyRelease) && w && !wants_input_method(w)) ||
+          !x->api.FilterEvent(&e, None)) {
+        if (w)
+          handle(x, w, &e);
+      }
     }
-    if (!x->running)
-      break;
     if (rwi_woken(x->wake))
-      rw_ui_invalidate(ui);
-    rw_ui_set_viewport(ui, x->width, x->height, x->scale);
-    if (rwi_shell_update(&x->shell, rwi_now_ms()))
-      repaint(x);
-    if (rw_ui_should_quit(ui))
-      break;
-    if (x->drag_asks && x->drag_source != None)
-      drag_reply(x, STATUS, 2, rw_ui_drag_accepted(ui)); /* 2: tell us about every movement */
-    x->drag_asks = false;
-    if (rw_ui_get_cursor(ui) != x->cursor) {
-      x->cursor = rw_ui_get_cursor(ui);
-      x->api.DefineCursor(x->dpy, x->win, x->cursors[x->cursor]);
+      rwi_shell_wake(&x->main->shell);
+    for (x11_window *w = x->main; w; w = next_window(w)) {
+      update_dialog(w);
+      update(w);
     }
-    update_input_method(x);
-    if (x->exposed.w > 0 && x->shell.display)
-      repaint(x);
-    else if (x->exposed.w > 0) /* nothing to paint, it is all in the buffer */
-      show(x, x->exposed);
-    x->exposed.w = 0;
+    if (!rwi_shell_sync(&x->main->shell))
+      return;
     x->api.Flush(x->dpy);
-    if (x->api.Pending(x->dpy) == 0) { /* sleeps for as long as nothing happens */
-      struct pollfd fds[2] = {{ConnectionNumber(x->dpy), POLLIN, 0}, {x->wake, POLLIN, 0}};
-      (void)poll(fds, 2, rwi_shell_delay(&x->shell, rwi_now_ms()));
-    }
+    if (x->api.Pending(x->dpy) == 0)
+      wait_for_events(x);
   }
 }
 
 int rwi_run_x11(const rw_app *app) {
-  x11 *x = calloc(1u, sizeof(*x));
+  x11 x;
   int result = RWI_NO_DISPLAY;
-  if (!x)
-    return 1;
-  x->wake = rwi_wake_open();
-  if (load(&x->api) && connect_display(x)) {
-    rw_clipboard clipboard = {x, clipboard_write, clipboard_read};
+  memset(&x, 0, sizeof(x));
+  x.wake = rwi_wake_open();
+  if (load(&x.api) && connect_display(&x)) {
     if (strcmp(setlocale(LC_CTYPE, NULL), "C") == 0)
       setlocale(LC_CTYPE, ""); /* input methods need the user's locale */
-    rwi_shell_start(&x->shell, app, rwi_wake, &x->wake);
-    rw_ui_set_clipboard(x->shell.ui, clipboard);
-    open_window(x);
-    loop(x);
-    rwi_hand_over_clipboard(x->owned);
-    rwi_shell_stop(&x->shell);
-    result = 0;
+    prepare(&x);
+    result = 1;
+    if (open_window(&x, app, NULL, false)) {
+      loop(&x);
+      rwi_hand_over_clipboard(x.owned);
+      close_window(&x, &x.main->shell);
+      result = 0;
+    }
   }
-  close_window(x);
-  if (x->wake >= 0)
-    close(x->wake);
-  free(x);
+  disconnect(&x);
+  if (x.wake >= 0)
+    close(x.wake);
   return result;
 }
 

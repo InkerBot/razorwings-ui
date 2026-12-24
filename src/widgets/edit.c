@@ -1,4 +1,5 @@
 #include "edit.h"
+#include "undo.h"
 
 #include <razorwings/text.h>
 
@@ -128,6 +129,10 @@ void rwi_edit_select(rwi_edit *e, int anchor, int caret) {
 bool rwi_edit_erase(rwi_edit *e, int from, int to) {
   if (from >= to)
     return false;
+  if (e->undo) {
+    rwi_undo_check(e->undo, e);
+    rwi_undo_note(e->undo, e, false, from, to - from);
+  }
   memmove(e->text + from, e->text + to, (size_t)(e->len - to) + 1u);
   e->len -= to - from;
   e->caret = e->anchor = from;
@@ -191,6 +196,8 @@ bool rwi_edit_insert(rwi_edit *e, const char *s, bool multiline) {
   int room, n;
   if (!s[0])
     return false;
+  if (e->undo)
+    rwi_undo_check(e->undo, e);
   changed = rwi_edit_erase_selection(e);
   room = e->cap - 1 - e->len;
   n = copy_filtered(NULL, room, s, multiline);
@@ -198,6 +205,8 @@ bool rwi_edit_insert(rwi_edit *e, const char *s, bool multiline) {
     return changed;
   memmove(e->text + e->caret + n, e->text + e->caret, (size_t)(e->len - e->caret) + 1u);
   copy_filtered(e->text + e->caret, room, s, multiline);
+  if (e->undo)
+    rwi_undo_note(e->undo, e, true, e->caret, n);
   e->len += n;
   e->caret = e->anchor = e->caret + n;
   return true;

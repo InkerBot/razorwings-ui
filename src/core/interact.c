@@ -5,6 +5,33 @@
 
 /* ---- Interaction ---- */
 
+bool rwi_focus_stop(rw_ui *ui, rw_id id, unsigned flags, rw_interaction *it) {
+  bool reached = false;
+  rwi_tab_stop *t = RWI_PUSH(ui->tab_stops);
+  t->id = id;
+  t->flags = flags;
+  t->layer = ui->layer;
+  if (ui->focus_next || ui->focus_wanted == id) {
+    ui->focus_next = false;
+    ui->focus_wanted = 0u;
+    rwi_set_focus(ui, id, flags, true);
+    ui->again = true;
+  }
+  if (ui->focus == id) {
+    if (ui->focus_flags != flags) { /* for example no longer read-only */
+      ui->focus_flags = flags;
+      rwi_new_text_session(ui);
+    }
+    ui->focus_seen = true;
+    ui->focus_layer = ui->layer;
+    it->focused = true;
+    it->focus_ring = ui->focus_ring;
+    reached = ui->focus_reveal;
+    ui->focus_reveal = false;
+  }
+  return reached;
+}
+
 rw_interaction rw_interact(rw_ui *ui, rw_id id, rw_rect r, unsigned flags) {
   rw_interaction it = {0};
   rw_rect seen = rw_intersect(r, ui->clip);
@@ -14,35 +41,12 @@ rw_interaction rw_interact(rw_ui *ui, rw_id id, rw_rect r, unsigned flags) {
   ui->last_hovered = false;
   it.mouse_x = ui->mx;
   it.mouse_y = ui->my;
+  if (flags & RW_OPTION)
+    rwi_option_add(ui, id, r, flags, &it);
   if (ui->disabled || ui->inert)
     return it;
-
-  if (flags & RW_FOCUSABLE) {
-    rwi_tab_stop *t = RWI_PUSH(ui->tab_stops);
-    t->id = id;
-    t->flags = flags;
-    t->layer = ui->layer;
-    if (ui->focus_next || ui->focus_wanted == id) {
-      ui->focus_next = false;
-      ui->focus_wanted = 0u;
-      rwi_set_focus(ui, id, flags, true);
-      ui->again = true;
-    }
-    if (ui->focus == id) {
-      if (ui->focus_flags != flags) { /* for example no longer read-only */
-        ui->focus_flags = flags;
-        rwi_new_text_session(ui);
-      }
-      ui->focus_seen = true;
-      ui->focus_layer = ui->layer;
-      it.focused = true;
-      it.focus_ring = ui->focus_ring;
-      if (ui->focus_reveal) {
-        ui->focus_reveal = false;
-        rw_reveal(ui, r);
-      }
-    }
-  }
+  if ((flags & RW_FOCUSABLE) && rwi_focus_stop(ui, id, flags, &it))
+    rw_reveal(ui, r);
   if (seen.w > 0 && seen.h > 0) {
     rwi_hit *h = RWI_PUSH(ui->hits);
     h->rect = seen;
@@ -150,8 +154,9 @@ static bool is_editing_key(unsigned mods, int key) {
   if (mods & RW_MOD_ALT)
     return false;
   if (mods & RW_MOD_CTRL)
-    return key == 'A' || key == 'C' || key == 'V' || key == 'X' || key == RW_KEY_LEFT ||
-           key == RW_KEY_RIGHT || key == RW_KEY_BACKSPACE || key == RW_KEY_DELETE;
+    return key == 'A' || key == 'C' || key == 'V' || key == 'X' || key == 'Y' || key == 'Z' ||
+           key == RW_KEY_LEFT || key == RW_KEY_RIGHT || key == RW_KEY_HOME || key == RW_KEY_END ||
+           key == RW_KEY_BACKSPACE || key == RW_KEY_DELETE;
   return key < 256 || (key >= RW_KEY_UP && key <= RW_KEY_RIGHT) || key == RW_KEY_HOME ||
          key == RW_KEY_END || key == RW_KEY_ENTER || key == RW_KEY_BACKSPACE ||
          key == RW_KEY_DELETE;

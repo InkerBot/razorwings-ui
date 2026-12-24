@@ -21,12 +21,15 @@ typedef struct rw_app {
   rw_view_fn view;
   void *user;            /* passed to every callback */
   const rw_theme *theme; /* NULL = rw_theme_dark */
-  const rw_font *font;   /* NULL = rw_font_block */
+  rw_font_desc font;     /* {0} = the built-in one, see font.h */
+  const rw_image *icon;  /* see rw_set_icon; NULL = the one of the system */
+  bool fullscreen;       /* to begin with */
   rw_view_fn on_start;   /* optional: before the first view */
   rw_view_fn on_stop;    /* optional: after the window has closed */
 } rw_app;
 
-/* Runs until the window is closed. Returns 0, or nonzero if no window could be opened. */
+/* Runs until the window is closed, and closes all others (window.h) with it. Returns 0, or nonzero
+ * if no window could be opened. */
 int rw_app_run(const rw_app *app);
 
 #if defined(__ANDROID__)

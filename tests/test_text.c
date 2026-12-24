@@ -1,5 +1,6 @@
 /* Text layout: what is kept has to be the same as what would be laid out from scratch, places and
  * positions have to fit together, and text with several looks. */
+#include "shape_font.h"
 #include "test.h"
 
 #include <razorwings/component.h>
@@ -16,6 +17,7 @@ typedef struct changing {
   rw_text_span spans[8];
   int span_count;
   bool plain; /* the spans only have colors */
+  bool latin; /* and Chinese: one direction */
   const rw_font *font;
   int differences, places, lines;
 } changing;
@@ -29,27 +31,39 @@ static bool equal(const rw_text_layout *a, const rw_text_layout *b) {
   return same;
 }
 
-/* Each position is at its place, unless two of them share one. */
+static bool near(int a, int b) { return abs(a - b) <= 1; } /* places are rounded */
+
+/* Whether a side of the character from `from` to `to` is at `x`. */
+static bool has_side(const rw_text_layout *t, int row, int from, int to, int x) {
+  const rw_rect r = rw_text_range(t, row, from, to);
+  return r.w > 0 && (near(r.x, x) || near(r.x + r.w, x));
+}
+
+/* Each position is at its place, unless two of them share one. That is so where the direction
+ * changes: then the one that is found is next to a character with a side there. */
 static bool fits_together(const rw_text_layout *t) {
-  int pos = rand() % (t->len + 1), row = rw_text_row_of(t, pos), at;
-  rw_rect caret, range;
+  int pos = rand() % (t->len + 1), row = rw_text_row_of(t, pos), at, x;
+  const rw_text_row *r = &t->rows[row];
+  rw_rect caret, range = rw_text_range(t, row, r->start, r->end);
+  if (!near(range.w, r->w) || (range.x != 0 && !r->rtl))
+    return false;
+  if (rw_text_hit(t, range.x + range.w + 1, row * t->line_h) != -1)
+    return false;
+  if (r->w > 1) {
+    at = rw_text_hit(t, range.x + range.w - 2, row * t->line_h);
+    if (at < r->start || at >= r->end)
+      return false;
+  }
   pos = pos > 0 ? rw_char_prev(t->text, t->len, rw_char_next(t->text, t->len, pos - 1)) : 0;
+  row = rw_text_row_of(t, pos);
   caret = rw_text_caret(t, pos);
-  if (caret.y != rw_text_row_of(t, pos) * RW_LINE_H)
+  if (caret.y != row * t->line_h)
     return false;
   at = rw_text_at(t, caret.x, caret.y);
-  if (rw_text_caret(t, at).x != caret.x && at != t->rows[rw_text_row_of(t, pos)].end)
-    return false;
-  range = rw_text_range(t, row, t->rows[row].start, t->rows[row].end);
-  if (range.w != t->rows[row].w || range.x != 0)
-    return false;
-  at = rw_text_hit(t, t->rows[row].w, row * RW_LINE_H);
-  if (at != -1)
-    return false;
-  if (t->rows[row].w == 0)
-    return true;
-  at = rw_text_hit(t, t->rows[row].w - 1, row * RW_LINE_H);
-  return at >= t->rows[row].start && at < t->rows[row].end;
+  x = rw_text_caret(t, at).x;
+  return near(x, caret.x) || at == t->rows[row].end ||
+         has_side(t, row, at, rw_char_next(t->text, t->len, at), caret.x) ||
+         (at > 0 && has_side(t, row, rw_char_prev(t->text, t->len, at), at, caret.x));
 }
 
 static void changing_view(rw_ui *ui, void *user) {
@@ -80,20 +94,12 @@ static int boundary(const changing *m, int pos) {
 }
 
 static void change(changing *m) {
-  static const char *const parts[] = {"a",
-                                      " ",
-                                      "  ",
-                                      "\n",
-                                      "word ",
-                                      "averyveryverylongword",
-                                      "\xe4\xb8\xad\xe6\x96\x87",
-                                      "\xe3\x80\x82",
-                                      "path/to,x",
-                                      "\xef\xbc\x88",
-                                      "e\xcc\x81",
-                                      "\xe2\x80\x8d",
-                                      "\n\n",
-                                      "x\n y "};
+  static const char *const parts[] = {
+      "a", " ", "  ", "\n", "word ", "averyveryverylongword", "\xe4\xb8\xad\xe6\x96\x87",
+      "\xe3\x80\x82", "path/to,x", "\xef\xbc\x88", "e\xcc\x81", "\xe2\x80\x8d", "\n\n", "x\n y ",
+      /* Hebrew, Arabic and Devanagari */
+      "\xd7\x90\xd7\x91 ", "\xd8\xa8\xd9\x84\xd8\xa7", "1.5) \xd8\xa8", "Affix (",
+      "\xe0\xa4\x95\xe0\xa5\x8d\xe0\xa4\xb7\xe0\xa4\xbf"};
   int from = boundary(m, rand() % (m->len + 1)), to = from, room;
   if (rand() % 3 == 0)
     to = boundary(m, from + rand() % (rand() % 6 ? 6 : 900));
@@ -101,7 +107,8 @@ static void change(changing *m) {
   memmove(m->text + from, m->text + to, (size_t)(m->len - to) + 1u);
   m->len -= to - from;
   for (int n = rand() % (rand() % 8 ? 3 : 90); n > 0; --n) {
-    const char *part = parts[rand() % (int)(sizeof(parts) / sizeof(parts[0]))];
+    const char *part =
+        parts[rand() % ((int)(sizeof(parts) / sizeof(parts[0])) - (m->latin ? 5 : 0))];
     room = (int)strlen(part);
     if (m->len + room > CAPACITY)
       break;
@@ -126,16 +133,18 @@ static void change(changing *m) {
   }
 }
 
-static void test_changes(void) {
-  static const char hex[] =
-      "0061:00003C42023E4242\n4E2D:"
-      "0100010001003FF821082108210821083FF821080100010001000100010001000100\n";
-  changing m = {.w = 200};
-  driver d = drive(changing_view, &m);
+static void test_changes_with(rw_font *font, rw_font *other, bool latin) {
+  static changing m;
+  driver d;
   int most = 0;
-  m.font = rw_font_parse(hex, sizeof(hex) - 1u, NULL);
+  memset(&m, 0, sizeof(m));
+  m.w = 200;
+  m.font = other;
+  m.latin = latin;
+  d = drive(changing_view, &m);
+  rw_set_font(d.ui, font);
   srand(5u);
-  for (int i = 0; i < 6000; ++i) {
+  for (int i = 0; i < 4000; ++i) {
     change(&m);
     rw_ui_invalidate(d.ui);
     update(&d);
@@ -147,7 +156,20 @@ static void test_changes(void) {
   CHECK_INT(m.places, 0);
   CHECK(most > 100);
   drive_end(&d);
-  rw_font_free((rw_font *)(uintptr_t)m.font);
+}
+
+static void test_changes(void) {
+  static const char hex[] =
+      "0061:00003C42023E4242\n4E2D:"
+      "0100010001003FF821082108210821083FF821080100010001000100010001000100\n";
+  const rw_font_data data = {boxes, sizeof(boxes), NULL};
+  rw_font *bitmap = font_from(hex, sizeof(hex) - 1u);
+  rw_font *vector =
+      rw_font_create(&(rw_font_desc){.data = &data, .size = 17, .no_system_fonts = true});
+  test_changes_with(NULL, bitmap, true);
+  test_changes_with(vector, bitmap, false);
+  rw_font_free(bitmap);
+  rw_font_free(vector);
 }
 
 /* ---- Places ---- */
@@ -186,7 +208,7 @@ static void places_view(rw_ui *ui, void *user) {
   t = rw_layout_text(ui, 2u, text, 9u, (rw_text_opts){.w = RW_ONE_LINE});
   CHECK(t->row_count == 1 && t->rows[0].end == 9);
   t = rw_layout_text(ui, 3u, text, 9u, (rw_text_opts){0, &bold, 1});
-  CHECK_INT(rw_text_caret(t, 2).x, ab + 2 * font->pixel);
+  CHECK_INT(rw_text_caret(t, 2).x, ab + 2 * 2);
   CHECK_INT(rw_text_caret(t, 8).x, rw_text_width(font, "e", 1u));
   t = rw_layout_text(ui, 4u, "", 0u, (rw_text_opts){.w = 50});
   CHECK(t->row_count == 1 && t->h == RW_TEXT_H && rw_text_at(t, 9, 9) == 0);
@@ -197,20 +219,19 @@ static void places_view(rw_ui *ui, void *user) {
 /* Every pixel once, also when it is translucent, and as wide as it is measured. */
 static void test_bold(void) {
   static uint32_t pixels[2][40 * 120];
-  rw_font bold = rw_font_block;
-  int differences = 0, ink = 0, w;
-  bold.bold = true;
-  bold.shadow = false;
-  w = rw_text_width(&bold, "Bold", 4u);
-  CHECK_INT(w, rw_text_width(NULL, "Bold", 4u) + 4 * bold.pixel);
+  const rw_font *bold = rw_font_variant(NULL, 1.0f, 700, false);
+  int differences = 0, ink = 0, w = rw_text_width(bold, "Bold", 4u);
+  CHECK(bold == rw_font_variant(NULL, 1.0f, 700, false));
+  CHECK_INT(w, rw_text_width(NULL, "Bold", 4u) + 4 * 2);
   for (int i = 0; i < 2; ++i) {
     rw_canvas cv = rw_canvas_make(pixels[i], 120, 40, 120, 1, RW_PIXEL_BGRX);
-    cv.font = &bold;
-    rw_canvas_rect(&cv, (rw_rect){0, 0, 120, 40}, 0xff000000u);
-    rw_canvas_text(&cv, 10, 10, "Bold", 4u, 1, i ? 0x80ffffffu : 0xffffffffu);
+    cv.font = bold;
+    rw_canvas_rect(&cv, (rw_rect){0, 0, 120, 40}, 0xffffffffu);
+    rw_canvas_text(&cv, 10, 10, "Bold", 4u, i ? 0x80000000u : 0xff000000u); /* no shadow */
   }
   for (int i = 0; i < 40 * 120; ++i) {
-    int x = i % 120, opaque = (int)(pixels[0][i] & 0xffu), half = (int)(pixels[1][i] & 0xffu);
+    int x = i % 120, opaque = 255 - (int)(pixels[0][i] & 0xffu);
+    int half = 255 - (int)(pixels[1][i] & 0xffu);
     ink += opaque > 0;
     differences += opaque > 0 ? half < 0x7e || half > 0x82 || x < 10 || x >= 10 + w : half != 0;
   }

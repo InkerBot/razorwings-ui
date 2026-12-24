@@ -10,13 +10,15 @@
  *   rw_interaction it = rw_gl_show(ui, "scene", &scene, RW_FILL, 300, RW_DRAGGABLE);
  *   if (it.held) { turn(it.mouse_x); rw_gl_changed(&scene); }
  *
- * It can be clipped, covered and faded like everything else. With app.h the GPU shows the window as
- * soon as there is a picture in it, about 5 ms for 4K. The picture is copied to memory instead,
- * which takes two to three times as long, if that is not possible, with host.h, while it is
- * translucent, and when an effect looks at it.
+ * It can be clipped, covered and faded like everything else, and effects can change it. With app.h
+ * it stays on the GPU. With host.h, or if the GPU cannot show the window, the picture is copied to
+ * memory, which takes about 10 ms for 4K.
  *
  * macOS has OpenGL 4.1 instead. Shaders that begin with "#version 300 es" work there as well, if
  * glShaderSource and glBindVertexArray come from rw_gl_frame.function.
+ *
+ * On Windows the functions of OpenGL have the calling convention APIENTRY, which only matters for
+ * 32-bit programs.
  *
  * Every rw_gl has a context of its own. Showing one changes the current context of the thread. */
 #ifndef RAZORWINGS_GL_H
@@ -52,8 +54,7 @@ typedef struct rw_gl {
 /* Draws again when it is shown the next time; also happens by itself when the size changes. To
  * animate, call it in every run of the view, together with rw_next_frame. */
 void rw_gl_changed(rw_gl *gl);
-/* Shows the picture, or a message if there is no OpenGL (always the case on Windows for now). See
- * rw_surface_show. */
+/* Shows the picture, or a message if there is no OpenGL. See rw_surface_show. */
 rw_interaction rw_gl_show(rw_ui *ui, const char *id, rw_gl *gl, int w, int h, unsigned flags);
 /* When it is no longer shown, for example in rw_app.on_stop. Deletes the context with everything
  * in it. */

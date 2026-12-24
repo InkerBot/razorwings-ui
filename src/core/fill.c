@@ -3,7 +3,7 @@
  * Every row of pixels is cut at several heights. The outline crosses each cut at a few places, and
  * what is inside between them is added up to how much of each pixel is covered. Nothing depends on
  * the clip, so that painting a part gives the same pixels as painting everything. */
-#include <razorwings/path.h>
+#include "internal.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -34,10 +34,12 @@ typedef struct filler {
   edge **active, **sorted; /* those that the current row may touch, from left to right */
   int32_t *change;         /* of the coverage, from pixel to pixel of the clip */
   int first, last;         /* what is in use of `change` */
+  /* Instead of painting: rows that begin at the clip, and whether there is anything in them. */
+  uint8_t *cover;
+  bool covers;
+  rwi_band_fn done;
+  void *ctx;
 } filler;
-
-static int imin(int a, int b) { return a < b ? a : b; }
-static int imax(int a, int b) { return a > b ? a : b; }
 
 /* ---- Edges ---- */
 
@@ -161,8 +163,8 @@ static void add_step(filler *f, int x, int sign) {
   part = x % UNIT;
   f->change[at] += sign * (UNIT - part);
   f->change[at + 1] += sign * part;
-  f->first = imin(f->first, at);
-  f->last = imax(f->last, at + 1);
+  f->first = rwi_min(f->first, at);
+  f->last = rwi_max(f->last, at + 1);
 }
 
 /* To the edge of a logical pixel, so that those whose middle is inside are filled. */
@@ -202,11 +204,29 @@ static void cut(filler *f, int active_count, int y, int weight) {
   f->sorted = swap;
 }
 
+/* What the row covers, to be painted by somebody else. */
+static void cover_row(filler *f, uint8_t *row) {
+  const int end = rwi_min(f->last + 1, f->cv->clip_x1 - f->cv->clip_x0);
+  int covered = 0;
+  for (int i = f->first; i < end;) {
+    const int from = i;
+    covered += f->change[i];
+    do
+      f->change[i++] = 0;
+    while (i < end && f->change[i] == 0);
+    if (covered > 0)
+      memset(row + from, (int)share(255u, covered), (size_t)(i - from));
+  }
+  f->covers = true;
+  if (f->last >= end)
+    f->change[f->last] = f->change[end] = 0;
+}
+
 static void paint_row(filler *f, int py) {
   rw_canvas *cv = f->cv;
   uint32_t *row = cv->pixels + (size_t)py * (size_t)cv->stride;
   uint32_t solid = rw_canvas_native(cv, f->brush.color);
-  int covered = 0, end = imin(f->last + 1, cv->clip_x1 - cv->clip_x0);
+  int covered = 0, end = rwi_min(f->last + 1, cv->clip_x1 - cv->clip_x0);
   for (int i = f->first; i < end;) {
     int from = cv->clip_x0 + i, to;
     covered += f->change[i];
@@ -233,11 +253,26 @@ static void paint_row(filler *f, int py) {
     f->change[f->last] = f->change[end] = 0; /* what lies outside */
 }
 
+/* The rows before `y` are complete. */
+static void end_band(filler *f, int first, int y) {
+  const size_t size = (size_t)(f->cv->clip_x1 - f->cv->clip_x0) * RWI_BAND;
+  if (f->covers) {
+    f->done(f->ctx, first, y - first, f->cover);
+    memset(f->cover, 0, size);
+  }
+  f->covers = false;
+}
+
 static void fill_rows(filler *f, int y0, int y1) {
-  int active_count = 0, next = 0, s = f->cv->scale;
+  const int w = f->cv->clip_x1 - f->cv->clip_x0;
+  int active_count = 0, next = 0, s = f->cv->scale, band = y0;
   for (int py = y0; py < y1; ++py) {
     int top = (f->crisp ? py / s * s : py) * UNIT, bottom = top + (f->crisp ? s : 1) * UNIT;
     int kept = 0, cuts;
+    if (f->cover && py - band == RWI_BAND) {
+      end_band(f, band, py);
+      band = py;
+    }
     while (next < f->edge_count && f->edges[next].y0 < bottom)
       f->active[active_count++] = &f->edges[next++];
     for (int i = 0; i < active_count; ++i) {
@@ -253,35 +288,57 @@ static void fill_rows(filler *f, int y0, int y1) {
     cuts = f->crisp ? 1 : active_count <= 64 ? 16 : active_count <= 256 ? 8 : 4;
     for (int i = 0; i < cuts; ++i)
       cut(f, active_count, top + (2 * i + 1) * (bottom - top) / (2 * cuts), FULL / UNIT / cuts);
-    paint_row(f, py);
+    if (f->cover)
+      cover_row(f, f->cover + (py - band) * w);
+    else
+      paint_row(f, py);
   }
+  if (f->cover)
+    end_band(f, band, y1);
 }
 
-void rw_canvas_fill(rw_canvas *cv, const rw_path *p, rw_brush brush) {
-  rw_rect b = rw_path_bounds(p, 1.0f);
-  int s = cv->scale;
-  int y0 = imax(b.y * s, cv->clip_y0), y1 = imin((b.y + b.h) * s, cv->clip_y1);
-  filler f = {0};
-  size_t n = (size_t)p->point_count;
+/* `f` says what to do with it. */
+static void fill(filler *f, const rw_path *p) {
+  const rw_canvas *cv = f->cv;
+  const rw_rect b = rw_path_bounds(p, 1.0f);
+  const int s = cv->scale;
+  const int y0 = rwi_max(b.y * s, cv->clip_y0), y1 = rwi_min((b.y + b.h) * s, cv->clip_y1);
+  const size_t n = (size_t)p->point_count;
 
   if (n == 0u || y0 >= y1 || cv->clip_x0 >= cv->clip_x1 || b.x * s >= cv->clip_x1 ||
       (b.x + b.w) * s <= cv->clip_x0)
     return;
-  f.cv = cv;
-  f.brush = brush;
-  f.crisp = p->crisp;
-  f.even_odd = p->even_odd;
-  f.edges = malloc(n * sizeof(*f.edges));
-  f.active = malloc(n * sizeof(*f.active));
-  f.sorted = malloc(n * sizeof(*f.sorted));
-  f.change = calloc((size_t)(cv->clip_x1 - cv->clip_x0) + 2u, sizeof(*f.change));
-  if (f.edges && f.active && f.sorted && f.change && prepare_brush(&f)) {
-    add_edges(&f, p);
-    fill_rows(&f, y0, y1);
+  f->crisp = p->crisp;
+  f->even_odd = p->even_odd;
+  f->edges = malloc(n * sizeof(*f->edges));
+  f->active = malloc(n * sizeof(*f->active));
+  f->sorted = malloc(n * sizeof(*f->sorted));
+  f->change = calloc((size_t)(cv->clip_x1 - cv->clip_x0) + 2u, sizeof(*f->change));
+  if (f->edges && f->active && f->sorted && f->change && prepare_brush(f)) {
+    add_edges(f, p);
+    fill_rows(f, y0, y1);
   }
-  free(f.edges);
-  free(f.active);
-  free(f.sorted);
-  free(f.ramp);
-  free(f.change);
+  free(f->edges);
+  free(f->active);
+  free(f->sorted);
+  free(f->ramp);
+  free(f->change);
+}
+
+void rw_canvas_fill(rw_canvas *cv, const rw_path *p, rw_brush brush) {
+  filler f = {.cv = cv, .brush = brush};
+  fill(&f, p);
+}
+
+void rwi_path_cover(const rw_path *p, int scale, rw_rect clip, rwi_band_fn done, void *ctx) {
+  rw_canvas cv = {.scale = scale,
+                  .clip_x0 = clip.x,
+                  .clip_y0 = clip.y,
+                  .clip_x1 = clip.x + clip.w,
+                  .clip_y1 = clip.y + clip.h};
+  filler f = {.cv = &cv, .done = done, .ctx = ctx};
+  if (clip.w <= 0 || clip.h <= 0 || !(f.cover = calloc((size_t)clip.w, RWI_BAND)))
+    return;
+  fill(&f, p);
+  free(f.cover);
 }

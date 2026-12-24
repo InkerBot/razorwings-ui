@@ -31,14 +31,11 @@ static uint32_t *compute(rw_ui *ui, int index, rw_rect r) {
   rwi_custom custom;
   rw_canvas below, out;
   uint32_t *source, *result;
-  const bool holes = ui->holes; /* scenes are needed as well */
 
   memcpy(&custom, ui->data.at + c->data, sizeof(custom));
   e = custom.what.effect;
   source = open_canvas(ui, rwi_physical(ui, rw_inset(c->clip, -e->reach, -e->reach)), &below);
-  ui->holes = false;
   rwi_paint_commands(ui, below, index);
-  ui->holes = holes;
   result = open_canvas(ui, r, &out);
   if (!ui->gpu_wanted || !e->shaders[0].code ||
       !rwi_gpu_run(&ui->gpu, e, &out, &below, c->rect, data, custom.size)) {
@@ -104,4 +101,4 @@ static void free_effects(rw_ui *ui) {
   rwi_gpu_close(ui->gpu);
 }
 
-const rwi_effects rwi_effect_functions = {paint_effect, sweep, free_effects};
+const rwi_effects rwi_effect_functions = {paint_effect, result_of, sweep, free_effects};

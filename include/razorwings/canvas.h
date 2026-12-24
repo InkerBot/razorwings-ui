@@ -12,10 +12,6 @@
 extern "C" {
 #endif
 
-/* Height of a line of text in any font, and the distance between two lines. */
-#define RW_TEXT_H 16
-#define RW_LINE_H 18
-
 /* 0xAARRGGBB, not premultiplied. */
 typedef uint32_t rw_color;
 #define RW_RGBA(r, g, b, a)                                                                        \
@@ -50,7 +46,7 @@ typedef struct rw_canvas {
   int stride;        /* physical pixels per row */
   int scale;
   rw_pixel_format format;
-  const rw_font *font;                    /* NULL = rw_font_block */
+  const rw_font *font;                    /* NULL = the built-in one */
   int clip_x0, clip_y0, clip_x1, clip_y1; /* physical pixels */
   /* private */
   int limit_x0, limit_y0, limit_x1, limit_y1; /* what the clip can be at most */
@@ -68,9 +64,8 @@ void rw_canvas_rrect(rw_canvas *cv, rw_rect r, int radius, rw_color fill, rw_col
 /* Line between two points, both included. The pen is a square: no smoothing, like everything else.
  */
 void rw_canvas_line(rw_canvas *cv, int x0, int y0, int x1, int y1, int thickness, rw_color color);
-/* One line of UTF-8 text, magnified `size` times. */
-void rw_canvas_text(rw_canvas *cv, int x, int y, const char *text, size_t len, int size,
-                    rw_color color);
+/* One line of UTF-8 text in the font of the canvas. */
+void rw_canvas_text(rw_canvas *cv, int x, int y, const char *text, size_t len, rw_color color);
 void rw_canvas_icon(rw_canvas *cv, int x, int y, const rw_icon *icon, rw_color color);
 /* Stretches the image over `dst` with nearest-neighbour sampling. */
 void rw_canvas_image(rw_canvas *cv, rw_rect dst, const rw_image *image);
@@ -98,14 +93,12 @@ static inline void rw_canvas_blend(uint32_t *pixel, uint32_t native, uint32_t al
   *pixel = rb | (ag & 0xff00ff00u);
 }
 
-/* ---- Text measurement (size 1). A NULL font means rw_font_block. ---- */
+/* ---- Text measurement. A NULL font means the built-in one. ---- */
 
 /* Decodes one code point and advances `*p`. Malformed input yields U+FFFD and advances one byte. */
 uint32_t rw_utf8_next(const char **p, const char *end);
 /* Chinese, Japanese and Korean characters, and emoji. */
 bool rw_is_wide(uint32_t codepoint);
-/* Characters that only affect their neighbours: variation selectors, joiners, text direction. */
-bool rw_is_zero_width(uint32_t codepoint);
 int rw_text_width(const rw_font *font, const char *text, size_t len);
 /* Number of bytes that fit into `max_w`, and their width. */
 size_t rw_text_fit(const rw_font *font, const char *text, size_t len, int max_w, int *width);
@@ -117,11 +110,13 @@ typedef struct rw_wrap {
   const char *line; /* current line, not NUL-terminated */
   size_t len;
   int width;
+  bool rtl; /* the paragraph runs from right to left: its lines belong to the right side */
   /* private */
-  const char *next, *end;
+  const char *text;
+  size_t total;
   const rw_font *font;
-  int max_w;
-  bool done;
+  int max_w, next;
+  bool new_paragraph;
 } rw_wrap;
 
 rw_wrap rw_wrap_make(const rw_font *font, const char *text, size_t len, int max_w);

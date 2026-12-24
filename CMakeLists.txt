@@ -23,32 +23,59 @@ add_library(razorwings_ui STATIC
   src/core/draw.c
   src/core/effect.c
   src/core/fill.c
-  src/core/font.c
-  src/core/font_block.c
+  src/core/form.c
   src/core/ime.c
   src/core/input.c
   src/core/interact.c
   src/core/layout.c
   src/core/motion.c
+  src/core/options.c
   src/core/overlay.c
   src/core/paint.c
   src/core/path.c
   src/core/scroll.c
   src/core/state.c
   src/core/surface.c
-  src/core/text.c
   src/core/text_layout.c
   src/core/theme.c
+  src/core/window.c
+  src/text/bidi.c
+  src/text/bitmap.c
+  src/text/cff.c
+  src/text/font.c
+  src/text/font_block.c
+  src/text/line.c
+  src/text/opentype.c
+  src/text/raster.c
+  src/text/sfnt.c
+  src/text/shape.c
+  src/text/syllables.c
+  src/text/truetype.c
+  src/text/unicode.c
+  src/text/unicode_data.c
+  src/gpu/api.c
+  src/gpu/chain.c
+  src/gpu/check.c
   src/gpu/display.c
   src/gpu/gl.c
+  src/gpu/painter.c
+  src/gpu/quads.c
   src/gpu/scene.c
   src/widgets/button.c
   src/widgets/card.c
+  src/widgets/color.c
+  src/widgets/combo.c
+  src/widgets/date.c
   src/widgets/edit.c
   src/widgets/icons.c
   src/widgets/input.c
+  src/widgets/match.c
+  src/widgets/number.c
+  src/widgets/pages.c
+  src/widgets/undo.c
   src/widgets/select.c
   src/widgets/sort.c
+  src/widgets/table.c
   src/widgets/text.c
   src/widgets/value.c
   src/platform/shell.c)
@@ -70,16 +97,20 @@ else()
   # left out by the linker, see rw_add_app.
   target_compile_options(razorwings_ui PRIVATE -Wall -Wextra -Wshadow -ffunction-sections
                                                -fdata-sections $<$<CONFIG:Release>:-O2>)
-  set_source_files_properties(src/core/canvas.c src/core/fill.c src/core/paint.c PROPERTIES
+  set_source_files_properties(src/core/canvas.c src/core/fill.c src/core/paint.c
+                              src/text/raster.c PROPERTIES
                               COMPILE_OPTIONS $<$<CONFIG:Release>:-O3>)
 endif()
 
 if(WIN32)
-  target_sources(razorwings_ui PRIVATE src/platform/app_win32.c src/gpu/none.c)
+  target_sources(razorwings_ui PRIVATE src/platform/app_win32.c src/platform/fonts_scan.c
+                                       src/platform/fonts_win32.c src/gpu/wgl.c)
   target_link_libraries(razorwings_ui PUBLIC user32 gdi32 imm32 ole32 shell32 uuid)
 elseif(ANDROID)
   target_sources(razorwings_ui PRIVATE src/platform/android/app.c src/platform/android/java.c
-                                       src/platform/android/text.c src/gpu/egl.c)
+                                       src/platform/android/text.c
+                                       src/platform/fonts_android.c src/platform/fonts_scan.c
+                                       src/gpu/egl.c)
   target_link_libraries(razorwings_ui PUBLIC android ${CMAKE_DL_LIBS})
 elseif(APPLE)
   enable_language(OBJC)
@@ -90,15 +121,20 @@ elseif(APPLE)
     set(RW_APPLE_SHELL src/platform/app_macos.m)
     target_link_libraries(razorwings_ui PUBLIC "-framework Cocoa" "-framework OpenGL")
   endif()
-  target_sources(razorwings_ui PRIVATE ${RW_APPLE_SHELL} src/gpu/apple.m)
+  target_sources(razorwings_ui PRIVATE ${RW_APPLE_SHELL} src/platform/fonts_apple.c
+                                       src/gpu/apple.m)
   set_source_files_properties(${RW_APPLE_SHELL} src/gpu/apple.m PROPERTIES
                               COMPILE_OPTIONS "-fobjc-arc")
   target_link_libraries(razorwings_ui PUBLIC "-framework Foundation" "-framework CoreGraphics"
+                                             "-framework CoreText"
                                              "-framework QuartzCore" "-framework IOSurface")
 else()
   target_sources(razorwings_ui PRIVATE
     src/platform/app_linux.c
     src/platform/app_x11.c
+    src/platform/dialogs_linux.c
+    src/platform/fonts_linux.c
+    src/platform/fonts_scan.c
     src/platform/wayland/app.c
     src/platform/wayland/buffer.c
     src/platform/wayland/frame.c
@@ -113,6 +149,34 @@ endif()
 include(cmake/RazorWingsApp.cmake)
 
 # ---- Examples and tests ----
+
+# The library is C. Its C++ interface consists of headers that need C++20, and RW_CXX tells whether
+# there is a compiler to build the examples and tests of those with.
+set(RW_CXX OFF)
+if(RW_BUILD_EXAMPLES OR RW_BUILD_TESTS)
+  include(CheckLanguage)
+  check_language(CXX)
+  if(CMAKE_CXX_COMPILER)
+    enable_language(CXX)
+    include(CheckCXXSourceCompiles)
+    if(NOT CMAKE_CXX_STANDARD OR CMAKE_CXX_STANDARD LESS 20)
+      set(CMAKE_CXX_STANDARD 20)
+    endif()
+    set(CMAKE_CXX_STANDARD_REQUIRED ON)
+    set(CMAKE_REQUIRED_INCLUDES "${PROJECT_SOURCE_DIR}/include")
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+    check_cxx_source_compiles("#include <razorwings/types.hpp>
+#ifndef RW_HAS_FORMAT
+#error no std::format
+#endif" RW_HAS_CXX20)
+    unset(CMAKE_TRY_COMPILE_TARGET_TYPE)
+    unset(CMAKE_REQUIRED_INCLUDES)
+    set(RW_CXX ${RW_HAS_CXX20})
+  endif()
+  if(NOT RW_CXX)
+    message(STATUS "No compiler for C++20 with std::format: leaving out the C++ examples and tests")
+  endif()
+endif()
 
 if(RW_BUILD_EXAMPLES)
   add_subdirectory(examples)

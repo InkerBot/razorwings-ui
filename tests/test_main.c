@@ -28,6 +28,11 @@ void test_check_str(const char *a, const char *b, const char *file, int line, co
 
 bool update(driver *d) { return rw_ui_update(d->ui, d->now, d->view, d->user); }
 
+rw_font *font_from(const char *file, size_t size) {
+  const rw_font_data data = {file, size, NULL};
+  return rw_font_create(&(rw_font_desc){.data = &data, .no_system_fonts = true});
+}
+
 driver drive(rw_view_fn view, void *user) {
   driver d = {rw_ui_create(), view, user, 10000u};
   rw_ui_set_viewport(d.ui, 400, 300, 1.0f);
@@ -103,8 +108,10 @@ static const struct {
               {"edit", test_edit},
               {"effect", test_effect},
               {"effect_gpu", test_effect_gpu},
+              {"fields", test_fields},
               {"font", test_font},
               {"ime", test_ime},
+              {"keyboard", test_keyboard},
               {"layout", test_layout},
               {"motion", test_motion},
               {"paint", test_paint},
@@ -115,7 +122,9 @@ static const struct {
               {"surface_gl", test_surface_gl},
               {"text", test_text},
               {"ui", test_ui},
+              {"shape", test_shape},
               {"widgets", test_widgets},
+              {"window", test_window},
               {"board_0", test_board_0},
               {"board_1", test_board_1},
               {"board_2", test_board_2},
@@ -138,7 +147,10 @@ static const struct {
               {"drawing_13", test_drawing_13},
               {"drawing_14", test_drawing_14},
               {"drawing_15", test_drawing_15},
-              {"gallery", test_gallery},
+              {"gallery_0", test_gallery_0},
+              {"gallery_1", test_gallery_1},
+              {"gallery_2", test_gallery_2},
+              {"gallery_3", test_gallery_3},
               {"inspector", test_inspector},
               {"workbench_0", test_workbench_0},
               {"workbench_1", test_workbench_1},

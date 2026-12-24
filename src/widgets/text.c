@@ -25,24 +25,42 @@ rw_swatch rwi_control_colors(rw_ui *ui, rw_interaction it) {
 }
 
 void rwi_label(rw_ui *ui, rw_rect r, int dx, rw_color color, const char *label) {
-  rw_draw_text_fit(ui, r.x + dx, r.y + (r.h - RW_TEXT_H) / 2, r.w - dx, color, label,
+  rw_draw_text_fit(ui, r.x + dx, r.y + (r.h - rw_get_text_h(ui)) / 2, r.w - dx, color, label,
                    rw_label_len(label));
 }
 
-rw_rect rwi_field(rw_ui *ui, const char *label, const char *note, int height) {
+void rwi_error(rw_ui *ui, int x, int y, int w, const char *message) {
+  rw_draw_text_fit(ui, x, y, w, rw_get_theme(ui)->tone[RW_TONE_DANGER].fg, message,
+                   strlen(message));
+}
+
+rw_color rwi_field_border(const rw_ui *ui, rw_id id, bool wrong) {
   const rw_theme *t = rw_get_theme(ui);
+  return wrong                  ? t->tone[RW_TONE_DANGER].fg
+         : rw_has_focus(ui, id) ? t->tone[RW_TONE_ACCENT].border
+                                : t->control.border;
+}
+
+rw_rect rwi_field(rw_ui *ui, rw_id id, const char *label, const char *note, int height,
+                  bool *wrong) {
+  const rw_theme *t = rw_get_theme(ui);
+  const char *error = rw_take_error(ui, id);
   size_t len = rw_label_len(label);
   bool header = len > 0u || note != NULL;
-  rw_rect r = rw_layout(ui, RW_FILL, height + (header ? RWI_LABEL_H : 0));
+  rw_rect r = rw_layout(ui, RW_FILL,
+                        height + (header ? rwi_label_h(ui) : 0) + (error ? rwi_label_h(ui) : 0));
   if (header) {
     size_t note_len = note ? strlen(note) : 0u;
     int note_w = rwi_text_w(ui, note ? note : "", note_len);
     rw_draw_text_fit(ui, r.x, r.y, r.w - note_w - (note ? 8 : 0), t->text_dim, label, len);
     if (note)
       rw_draw_text(ui, r.x + r.w - note_w, r.y, t->text_muted, note, note_len);
-    r.y += RWI_LABEL_H;
-    r.h = height;
+    r.y += rwi_label_h(ui);
   }
+  r.h = height;
+  if (error)
+    rwi_error(ui, r.x, r.y + r.h + 2, r.w, error);
+  *wrong = error != NULL;
   return r;
 }
 
@@ -50,12 +68,12 @@ rw_rect rwi_field(rw_ui *ui, const char *label, const char *note, int height) {
 
 #define LONG_TEXT 1024 /* bytes from which it is worth keeping where the lines are */
 
-static void paragraph(rw_ui *ui, int size, rw_color color, const char *text) {
+static void paragraph(rw_ui *ui, rw_color color, const char *text) {
   size_t len = strlen(text);
   rw_size s = rw_measure_text(ui, text, len, 0);
-  int natural = rwi_maxi(s.w * size, 1), w = rw_layout_width(ui, natural);
+  int natural = rwi_maxi(s.w, 1), w = rw_layout_width(ui, natural);
   rw_rect r;
-  if (len >= LONG_TEXT && size == 1) {
+  if (len >= LONG_TEXT) {
     rw_text_opts o = {.w = w < natural ? rwi_maxi(w, 1) : 0};
     const rw_text_layout *t = rw_layout_text(ui, rw_make_id(ui, "##long text"), text, len, o);
     r = rw_layout(ui, natural, t->h);
@@ -63,21 +81,27 @@ static void paragraph(rw_ui *ui, int size, rw_color color, const char *text) {
     return;
   }
   if (w < natural)
-    s = rw_measure_text(ui, text, len, rwi_maxi(w / size, 1));
-  r = rw_layout(ui, natural, s.h * size);
-  if (rw_visible(ui, rw_inset(r, 0, -8 * size))) /* accents, shadows */
-    rw_draw_text_wrapped(ui, r.x, r.y, w, size, color, text, len);
+    s = rw_measure_text(ui, text, len, rwi_maxi(w, 1));
+  r = rw_layout(ui, natural, s.h);
+  if (rw_visible(ui, rw_inset(r, 0, -rw_get_text_h(ui) / 2))) /* accents, shadows */
+    rw_draw_text_wrapped(ui, r.x, r.y, w, color, text, len);
 }
 
-void rw_title(rw_ui *ui, const char *text) { paragraph(ui, 2, rw_get_theme(ui)->text, text); }
-void rw_text(rw_ui *ui, const char *text) { paragraph(ui, 1, rw_get_theme(ui)->text, text); }
+void rw_title(rw_ui *ui, const char *text) {
+  const rw_theme *t = rw_get_theme(ui);
+  const float scale = t->title_scale > 0.0f ? t->title_scale : 1.5f;
+  RW_FONT_SCOPE(ui, rw_font_variant(rw_get_font(ui), scale, t->title_weight, false))
+  paragraph(ui, t->text, text);
+}
+
+void rw_text(rw_ui *ui, const char *text) { paragraph(ui, rw_get_theme(ui)->text, text); }
 
 void rw_text_muted(rw_ui *ui, const char *text) {
-  paragraph(ui, 1, rw_get_theme(ui)->text_muted, text);
+  paragraph(ui, rw_get_theme(ui)->text_muted, text);
 }
 
 void rw_text_tone(rw_ui *ui, rw_tone tone, const char *text) {
-  paragraph(ui, 1, rw_get_theme(ui)->tone[tone].fg, text);
+  paragraph(ui, rw_get_theme(ui)->tone[tone].fg, text);
 }
 
 void rw_textf(rw_ui *ui, const char *fmt, ...) {
@@ -130,7 +154,7 @@ int rw_rich_text(rw_ui *ui, const char *text, const rw_text_span *spans, int cou
 
 void rw_text_line(rw_ui *ui, rw_color color, const char *text) {
   size_t len = strlen(text);
-  rw_rect r = rw_layout(ui, rwi_maxi(rwi_text_w(ui, text, len), 1), RW_TEXT_H);
+  rw_rect r = rw_layout(ui, rwi_maxi(rwi_text_w(ui, text, len), 1), rw_get_text_h(ui));
   rw_draw_text_fit(ui, r.x, r.y, r.w, color, text, len);
 }
 
@@ -138,8 +162,8 @@ void rw_section(rw_ui *ui, const char *title, const char *note) {
   const rw_theme *t = rw_get_theme(ui);
   size_t len = strlen(title), note_len = note ? strlen(note) : 0u;
   int note_w = rwi_text_w(ui, note ? note : "", note_len);
-  rw_rect r = rw_layout(ui, RW_FILL, 18);
-  rw_draw_rect(ui, (rw_rect){r.x, r.y + 2, 3, 14}, t->tone[RW_TONE_ACCENT].fg);
+  rw_rect r = rw_layout(ui, RW_FILL, rw_get_text_h(ui) + 2);
+  rw_draw_rect(ui, (rw_rect){r.x, r.y + 2, 3, r.h - 4}, t->tone[RW_TONE_ACCENT].fg);
   rw_draw_text_fit(ui, r.x + 8, r.y + 1, r.w - 8, t->text, title, len);
   if (note && rwi_text_w(ui, title, len) + note_w + 32 < r.w)
     rw_draw_text(ui, r.x + r.w - note_w, r.y + 1, t->text_muted, note, note_len);
@@ -149,7 +173,7 @@ void rw_section(rw_ui *ui, const char *title, const char *note) {
 
 void rw_badge(rw_ui *ui, rw_tone tone, const char *text) {
   const rw_swatch *c = &rw_get_theme(ui)->tone[tone];
-  rw_rect r = rw_layout(ui, rwi_text_w(ui, text, strlen(text)) + 2 * 8, 20);
+  rw_rect r = rw_layout(ui, rwi_text_w(ui, text, strlen(text)) + 2 * 8, rw_get_text_h(ui) + 4);
   rw_draw_panel(ui, r, r.h / 2, c->bg, c->border);
   rw_draw_text_fit(ui, r.x + 8, r.y + 2, r.w - 2 * 8, c->fg, text, strlen(text));
 }

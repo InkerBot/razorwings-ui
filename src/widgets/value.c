@@ -3,6 +3,8 @@
 
 #include <stdio.h>
 
+#define PAGE 0.1f /* of the range: Page Up and Page Down */
+
 /* Track with a draggable knob. `fraction` and `key_step` are relative to the whole range. Returns
  * whether the user is moving the knob, even if it ends up where it was. */
 static bool slider(rw_ui *ui, const char *label, const char *value_text, float *fraction,
@@ -10,7 +12,8 @@ static bool slider(rw_ui *ui, const char *label, const char *value_text, float *
   const rw_theme *t = rw_get_theme(ui);
   const int knob_w = 10;
   rw_id id = rw_make_id(ui, label);
-  rw_rect r = rwi_field(ui, label, value_text, 16);
+  bool wrong;
+  rw_rect r = rwi_field(ui, id, label, value_text, 16, &wrong);
   rw_interaction it = rw_interact(ui, id, r, RW_FOCUSABLE | RW_DRAGGABLE);
   int travel = rwi_maxi(r.w - knob_w, 1);
   float f = *fraction;
@@ -21,16 +24,25 @@ static bool slider(rw_ui *ui, const char *label, const char *value_text, float *
   if (it.held)
     f = (float)(it.mouse_x - r.x - knob_w / 2) / (float)travel;
   if (it.focused) {
-    int dir = rw_take_key(ui, 0u, RW_KEY_RIGHT) - rw_take_key(ui, 0u, RW_KEY_LEFT);
-    f += key_step * (float)dir;
-    moving = moving || dir != 0;
+    const float page = key_step > PAGE ? key_step : PAGE;
+    const struct {
+      int key;
+      float by;
+    } steps[] = {{RW_KEY_RIGHT, key_step},  {RW_KEY_LEFT, -key_step}, {RW_KEY_PAGE_UP, page},
+                 {RW_KEY_PAGE_DOWN, -page}, {RW_KEY_END, 1.0f},       {RW_KEY_HOME, -1.0f}};
+    for (int i = 0; i < 6; ++i) {
+      if (rw_take_key(ui, 0u, steps[i].key)) {
+        f += steps[i].by;
+        moving = true;
+      }
+    }
   }
   f = f < 0.0f ? 0.0f : f > 1.0f ? 1.0f : f;
   if (it.hovered)
     rw_set_cursor(ui, RW_CURSOR_HAND);
 
   knob = (rw_rect){r.x + (int)(f * (float)travel + 0.5f), r.y + 1, knob_w, 14};
-  rw_draw_panel(ui, track, 3, t->field, t->border);
+  rw_draw_panel(ui, track, 3, t->field, wrong ? rwi_field_border(ui, id, true) : t->border);
   rw_draw_panel(ui, (rw_rect){track.x, track.y, knob.x - track.x + knob_w / 2, track.h}, 3,
                 t->tone[RW_TONE_ACCENT].border, 0u);
   rw_draw_panel(ui, knob, 3, it.held ? t->tone[RW_TONE_ACCENT].fg : c.bg,
@@ -86,7 +98,7 @@ bool rw_stepper(rw_ui *ui, const char *label, int *value, int min, int max, int 
   if (rw_icon_button(ui, "-", &rw_icon_minus))
     next = before - step;
   rw_disabled_end(ui);
-  box = rw_layout(ui, rwi_maxi(text_w + 12, 48), RWI_CONTROL_H);
+  box = rw_layout(ui, rwi_maxi(text_w + 12, 48), rw_get_control_h(ui));
   rw_draw_panel(ui, box, t->control_radius, t->field, t->border);
   rwi_label(ui, box, (box.w - text_w) / 2, t->text, text);
   rw_disabled_begin(ui, before >= max);

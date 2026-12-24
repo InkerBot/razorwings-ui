@@ -1,10 +1,8 @@
-/* Windows that the GPU shows. That is worth it when there are OpenGL scenes, which then never have
- * to leave the GPU.
+/* Windows that the GPU paints and shows. The picture never has to leave the GPU, and neither do
+ * OpenGL scenes and effects.
  *
- * The CPU paints everything else as always, but leaves holes where the scenes are. The GPU puts
- * the scenes below that picture. So what covers a scene, fades or is cut off, needs no attention.
- *
- * Shells only get here through rwi_display_functions_of: an app without scenes has none of this. */
+ * Shells use it if they can. If there is no GPU, or as soon as something goes wrong, they paint
+ * with the CPU instead, which gives the same picture. */
 #ifndef RWI_DISPLAY_H
 #define RWI_DISPLAY_H
 
@@ -12,32 +10,29 @@
 
 #include <razorwings/gl.h>
 
-/* The window of the system, if OpenGL can draw into it: that of X11 or Android. Otherwise the shell
- * takes the pictures as dmabufs or IOSurfaces. */
+/* The window of the system, if OpenGL can draw into it: that of X11, Android or Windows. Otherwise
+ * the shell takes the pictures as dmabufs or IOSurfaces. */
 typedef struct rwi_native {
   void *x11_display;
-  unsigned long window, visual; /* Android: ANativeWindow and its format */
+  uintptr_t window, visual; /* Android: ANativeWindow and its format; Windows: HWND and nothing */
   uint64_t device; /* for dmabufs: number of the file of the GPU that will read them, 0 = any */
 } rwi_native;
 
 #define RWI_TARGETS 3 /* pictures to draw into, if it is not the window */
 
 typedef struct rwi_display rwi_display;
-typedef struct rwi_display_functions {
-  /* NULL if there is no GPU, or it cannot do this. From then on the picture has holes. */
-  rwi_display *(*open)(rw_ui *ui, const rwi_native *native);
-  void (*close)(rwi_display *d);
-  /* Gives a target its size, and access to it. */
-  bool (*export)(rwi_display *d, int target, int w, int h, rwi_dmabuf *out);
-  /* Shows the picture, of which only the dirty parts have changed since the last time, together
-   * with the scenes; or puts it into a target. After false, close it and do without. */
-  bool (*draw)(rwi_display *d, int target, const uint32_t *pixels, int w, int h,
-               const rw_rect *dirty, int count);
-} rwi_display_functions;
-
-/* NULL as long as there has been no scene. */
-const rwi_display_functions *rwi_display_functions_of(const rw_ui *ui);
-extern const rwi_display_functions rwi_display_gpu;
+/* Neither the application nor RW_UI_GPU=0 is against it. */
+bool rwi_display_wanted(const rw_ui *ui);
+/* NULL if there is no GPU, it does not paint what it should, or it is not wanted. */
+rwi_display *rwi_display_open(rw_ui *ui, const rwi_native *native);
+void rwi_display_close(rwi_display *d);
+/* Gives a target its size, and access to it. */
+bool rwi_display_export(rwi_display *d, int target, int w, int h, rwi_dmabuf *out);
+/* Paints what has changed and shows it, or puts it into a target. `dirty` tells what that was.
+ * After false, close it and do without. */
+bool rwi_display_draw(rwi_display *d, int target, const rw_rect **dirty, int *count);
+/* The window of the system has lost what was in it. */
+void rwi_display_expose(rwi_display *d);
 
 /* ---- scene.c ---- */
 

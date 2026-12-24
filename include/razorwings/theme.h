@@ -1,9 +1,10 @@
-/* RazorWings-UI: colors and shape tokens.
+/* RazorWings-UI: colors, shapes and sizes.
  *
  * To customize, copy a built-in theme, change some fields and pass it to rw_set_theme():
  *   rw_theme t = rw_theme_dark;
  *   t.radius = t.control_radius = 0;
- *   rw_set_theme(ui, &t);  */
+ *   rw_set_theme(ui, &t);
+ * The size of text is part of the font, see font.h. */
 #ifndef RAZORWINGS_THEME_H
 #define RAZORWINGS_THEME_H
 
@@ -44,6 +45,10 @@ typedef struct rw_theme {
   int control_radius; /* buttons, fields */
   int pad;            /* window and card padding */
   int gap;            /* default distance between items */
+  /* Sizes that follow those of the font, unless you set them. */
+  int control_h;     /* buttons, fields, rows of menus; 0 = the height of the text + 8 */
+  float title_scale; /* size of titles compared to other text; 0 = 1.5 */
+  int title_weight;  /* 0 = that of the font, 700 = bold */
 } rw_theme;
 
 extern const rw_theme rw_theme_dark;

@@ -1,14 +1,23 @@
-/* RazorWings-UI: pixel fonts.
+/* RazorWings-UI: fonts.
  *
- * rw_font_block is built in and used by default. It has the look of Minecraft: proportional 7-pixel
- * letters drawn at double size with a drop shadow; ASCII and Western European.
+ * Without one of your own, text has the look of Minecraft: proportional 7-pixel letters drawn at
+ * double size with a drop shadow. Any other font can take its place:
  *
- * Other characters, such as Chinese, are taken from a bitmap font at build time. Only those that
- * appear in string literals of the application end up in the binary:
+ *   static const rw_app app = {.title = "...", .view = view, .font = {.family = "sans-serif"}};
  *
- *   CMake:  rw_embed_font(my_app NAME app_font)
+ * There are bitmap fonts (.hex, .bdf) and vector fonts (.ttf, .otf, .ttc, also variable ones). They
+ * come from the program itself, from a file, or from the system. Characters that a font lacks are
+ * looked for in others, and in the end in those of the system.
+ *
+ * To make sure that they are there, put them into the program. Only what appears in its string
+ * literals takes up space:
+ *
+ *   CMake:  rw_embed_font(my_app NAME app_font FONT Inter.ttf NotoSansSC.otf)
  *   C:      RW_FONT(app_font, "");
- *           static const rw_app app = {.title = "...", .view = view, .font = &app_font};  */
+ *           static const rw_app app = {.title = "...", .view = view, .font = {.data = &app_font}};
+ *
+ * Text is shaped: letters join and form ligatures, marks find their place, and Arabic and Hebrew
+ * run from right to left. */
 #ifndef RAZORWINGS_FONT_H
 #define RAZORWINGS_FONT_H
 
@@ -20,61 +29,59 @@
 extern "C" {
 #endif
 
-/* Bitmaps are stored row by row, each row starting at a new byte, leftmost pixel first. Sizes are
- * in font pixels; `x` and `y` lead from the pen position on the baseline to the top left corner. */
-typedef struct rw_font_glyph {
-  uint32_t codepoint : 24, advance : 8;
-  uint32_t offset : 24, w : 8;
-  int8_t x, y;
-  uint8_t h, reserved;
-} rw_font_glyph;
+/* The bytes of a font file. They must stay valid as long as fonts made from them. */
+typedef struct rw_font_data {
+  const void *bytes;
+  size_t size;
+  const struct rw_font_data *next; /* searched for characters that this one lacks, and for bold and
+                                      italic versions of the same family */
+} rw_font_data;
 
-typedef struct rw_font {
-  const rw_font_glyph *glyphs; /* sorted by code point */
-  const uint8_t *bits;
-  int count;
-  int pixel; /* size of a font pixel in logical pixels */
-
-  /* How text is set. Only the first font of a chain decides on these. */
-  int ascent;  /* logical pixels from the top of a line to the baseline */
-  int spacing; /* logical pixels added after each character */
-  bool shadow; /* draw a shadow behind light text */
-  bool bold;   /* a copy of a font with this set is its bold version, one font pixel wider */
-
-  const struct rw_font *fallback; /* searched for characters this font lacks */
-} rw_font;
-
-extern const rw_font rw_font_block;
-
+/* Declares a font made by rw_embed_font(). `extra` lists characters to include although they appear
+ * in no string literal, for example those of texts loaded at run time. */
 #ifdef __cplusplus
 #define RWI_EXTERN_C extern "C"
 #else
 #define RWI_EXTERN_C extern
 #endif
-/* Declares a font made by rw_embed_font(). `extra` lists characters to include although they appear
- * in no string literal, for example those of texts loaded at run time. */
 #define RW_FONT(name, extra)                                                                       \
-  RWI_EXTERN_C const rw_font name;                                                                 \
+  RWI_EXTERN_C const rw_font_data name;                                                            \
   typedef char name##_extra_characters[sizeof(extra) > 0 ? 1 : -1]
 
-/* Reads a font at run time instead, with all its glyphs: .hex (GNU Unifont) or .bdf, not
- * compressed. `base` provides the metrics and the Latin letters, NULL means rw_font_block. Returns
- * NULL if there is nothing usable. The font must outlive every rw_ui that uses it. */
-rw_font *rw_font_load(const char *path, const rw_font *base);
-rw_font *rw_font_parse(const char *data, size_t len, const rw_font *base);
+/* What font to use. The first of `data`, `path` and `family` that is set counts; with none of them
+ * it is the built-in one. That one also provides the Latin letters for bitmap fonts. */
+typedef struct rw_font_desc {
+  const rw_font_data *data;
+  const char *path;
+  /* An installed one: "Noto Sans", or in general "sans-serif", "serif", "monospace" or "system-ui".
+   * Of several, "Inter, sans-serif", the first one that is there. */
+  const char *family;
+  float size; /* of an em, in logical pixels; 0 = 14. Bitmap fonts: multiples of 16 */
+  int weight; /* 100 to 900; 0 = 400, 700 is bold */
+  bool italic;
+  const rw_font_data *fallback; /* more fonts to look for characters in */
+  const char *language; /* "zh-CN" or "ja": Chinese characters look different in each; NULL = that
+                           of the system */
+  bool no_system_fonts; /* what none of the above has is shown as a box: the same on every system */
+} rw_font_desc;
+
+typedef struct rw_font rw_font;
+
+/* A font remembers what it has drawn, so make one and keep it. Only one thread may use it. NULL
+ * instead of a description means all defaults. Returns NULL if what is asked for is not there. */
+rw_font *rw_font_create(const rw_font_desc *desc);
 void rw_font_free(rw_font *font);
 
-/* ---- For renderers ---- */
+/* The same font `scale` times as large and in another weight (0 = its own). It belongs to `font`,
+ * and asking again returns the same one. Where no such version exists, letters are made bolder or
+ * slanted. */
+const rw_font *rw_font_variant(const rw_font *font, float scale, int weight, bool italic);
 
-typedef struct rw_glyph { /* sizes in logical pixels, except for the bitmap */
-  const uint8_t *bits;    /* NULL if no font of the chain has the character */
-  int w, h;               /* bitmap */
-  int x, y;               /* from the top left corner of the line */
-  int pixel, advance;
-} rw_glyph;
-rw_glyph rw_font_find(const rw_font *font, uint32_t codepoint);
-/* Only the advance, which is all that measuring needs. */
-int rw_font_advance(const rw_font *font, uint32_t codepoint);
+/* The height of a line of text, and the distance between two lines. NULL = the built-in font. */
+int rw_font_text_height(const rw_font *font);
+int rw_font_line_height(const rw_font *font);
+/* Whether there is a glyph for a character, no matter from where. */
+bool rw_font_has(const rw_font *font, uint32_t codepoint);
 
 #ifdef __cplusplus
 }

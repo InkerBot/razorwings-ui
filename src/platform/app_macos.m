@@ -5,7 +5,10 @@
 #include "apple_gpu.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+static void sync_soon(void);
 
 static bool clipboard_write(void *ctx, const char *text) {
   NSPasteboard *board = [NSPasteboard generalPasteboard];
@@ -35,7 +38,9 @@ static unsigned translate_mods(NSEvent *event) {
 /* NSTextInputClient makes input methods work. */
 @interface RazorWingsView : NSView <NSTextInputClient>
 - (void)releaseKeys;
-- (void)wake;
+- (void)update;
+- (void)filesChosen:(NSArray<NSURL *> *)files;
+@property(nonatomic, readonly) rwi_shell *shell; /* NULL once the window is closed */
 @end
 
 @implementation RazorWingsView {
@@ -56,6 +61,10 @@ static unsigned translate_mods(NSEvent *event) {
     [self registerForDraggedTypes:@[ NSPasteboardTypeFileURL, NSPasteboardTypeString ]];
   }
   return self;
+}
+
+- (rwi_shell *)shell {
+  return _shell;
 }
 
 - (BOOL)isFlipped {
@@ -95,10 +104,7 @@ static unsigned translate_mods(NSEvent *event) {
   [self updateInputMethod];
   if (!_shell)
     return;
-  if (rw_ui_should_quit(_shell->ui)) {
-    [self.window performSelector:@selector(close) withObject:nil afterDelay:0.0];
-    return;
-  }
+  sync_soon();
   [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(update) object:nil];
   delay = rwi_shell_delay(_shell, rwi_now_ms());
   if (rwi_gpu_paced(_link, _shell, delay) || delay < 0)
@@ -110,6 +116,8 @@ static unsigned translate_mods(NSEvent *event) {
 
 - (void)startGPU {
   self.wantsLayer = YES;
+  if (_link)
+    return;
   if (@available(macOS 14.0, *)) {
     _link = [self displayLinkWithTarget:self selector:@selector(nextFrame:)];
     [_link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
@@ -395,11 +403,16 @@ static int translate_key(NSEvent *event) {
   [self update];
 }
 
-/* Another thread has called rw_wake. */
-- (void)wake {
+/* Names one after the other; none if the dialog was cancelled. */
+- (void)filesChosen:(NSArray<NSURL *> *)files {
+  NSMutableData *data = [NSMutableData data];
   if (!_shell)
     return;
-  rw_ui_invalidate(_shell->ui);
+  for (NSURL *file in files) {
+    const char *name = rwi_utf8(file.path);
+    [data appendBytes:name length:strlen(name) + 1u];
+  }
+  rw_ui_files_chosen(_shell->ui, data.bytes, data.length);
   [self update];
 }
 
@@ -510,48 +523,318 @@ static NSString *plain(id string) {
 
 @end
 
+/* ---- Windows ---- */
+
+typedef struct mac_window {
+  rwi_shell shell;
+  CFTypeRef window; /* retained */
+} mac_window;
+
+static rwi_shell *g_main; /* NULL while there is none */
+
+static NSWindow *window_of(rwi_shell *s) {
+  return (__bridge NSWindow *)((mac_window *)(void *)s)->window;
+}
+
+static RazorWingsView *view_of(rwi_shell *s) { return (RazorWingsView *)window_of(s).contentView; }
+
+static void set_title(void *ctx, rwi_shell *s, const char *title) {
+  (void)ctx;
+  window_of(s).title = rwi_string(title, (int)strlen(title));
+}
+
+/* Windows have none here, but the application does. */
+static void set_icon(void *ctx, rwi_shell *s, const rw_image *icon) {
+  enum { SIZE = 256 };
+  NSBitmapImageRep *pixels;
+  NSImage *image;
+  uint32_t *argb;
+  (void)ctx;
+  if (s->owner)
+    return;
+  argb = icon ? malloc(SIZE * SIZE * sizeof(*argb)) : NULL;
+  if (!argb) {
+    NSApp.applicationIconImage = nil;
+    return;
+  }
+  rwi_shell_scale_icon(icon, argb, SIZE);
+  pixels = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+                                                   pixelsWide:SIZE
+                                                   pixelsHigh:SIZE
+                                                bitsPerSample:8
+                                              samplesPerPixel:4
+                                                     hasAlpha:YES
+                                                     isPlanar:NO
+                                               colorSpaceName:NSDeviceRGBColorSpace
+                                                 bitmapFormat:NSBitmapFormatAlphaNonpremultiplied
+                                                  bytesPerRow:SIZE * 4
+                                                 bitsPerPixel:32];
+  for (int i = 0; i < SIZE * SIZE; ++i) {
+    unsigned char *to = pixels.bitmapData + 4 * i;
+    to[0] = (unsigned char)(argb[i] >> 16);
+    to[1] = (unsigned char)(argb[i] >> 8);
+    to[2] = (unsigned char)argb[i];
+    to[3] = (unsigned char)(argb[i] >> 24);
+  }
+  free(argb);
+  image = [[NSImage alloc] initWithSize:NSMakeSize(SIZE / 2, SIZE / 2)];
+  [image addRepresentation:pixels];
+  NSApp.applicationIconImage = image;
+}
+
+static bool is_fullscreen(NSWindow *window) {
+  return (window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+}
+
+/* Takes a while. The delegate is told when it has happened. */
+static void set_fullscreen(void *ctx, rwi_shell *s, bool on) {
+  (void)ctx;
+  if (is_fullscreen(window_of(s)) != on)
+    [window_of(s) toggleFullScreen:nil];
+}
+
+static void refresh(void *ctx, rwi_shell *s) {
+  (void)ctx;
+  [view_of(s) update];
+}
+
+/* The extensions of all types together, or nil if one of them is everything. */
+static NSArray<NSString *> *extensions_of(const char *types) {
+  NSMutableArray<NSString *> *all = [NSMutableArray array];
+  while (types) {
+    char name[128], extensions[256];
+    types = rwi_shell_next_type(types, name, extensions);
+    for (NSString *one in
+         [rwi_string(extensions, (int)strlen(extensions)) componentsSeparatedByString:@" "]) {
+      if ([one isEqualToString:@"*"])
+        return nil;
+      if (one.length > 0)
+        [all addObject:one];
+    }
+  }
+  return all.count > 0 ? all : nil;
+}
+
+static void ask_files(void *ctx, rwi_shell *s, const rw_file_opts *o) {
+  RazorWingsView *view = view_of(s);
+  NSSavePanel *panel;
+  NSOpenPanel *open = nil;
+  (void)ctx;
+  if (o->mode == RW_FILE_SAVE) {
+    panel = [NSSavePanel savePanel];
+    if (o->name)
+      panel.nameFieldStringValue = rwi_string(o->name, (int)strlen(o->name));
+  } else {
+    panel = open = [NSOpenPanel openPanel];
+    open.canChooseFiles = o->mode != RW_FILE_FOLDER;
+    open.canChooseDirectories = o->mode == RW_FILE_FOLDER;
+    open.allowsMultipleSelection = o->mode == RW_FILE_OPEN_SEVERAL;
+  }
+  if (o->title) /* a sheet has no title bar */
+    panel.message = rwi_string(o->title, (int)strlen(o->title));
+  if (o->folder)
+    panel.directoryURL = [NSURL fileURLWithPath:rwi_string(o->folder, (int)strlen(o->folder))
+                                    isDirectory:YES];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations" /* what replaces it needs macOS 11 */
+  if (o->mode != RW_FILE_FOLDER)
+    panel.allowedFileTypes = extensions_of(o->types);
+#pragma clang diagnostic pop
+  [panel beginSheetModalForWindow:window_of(s)
+                completionHandler:^(NSModalResponse response) {
+                  [view filesChosen:response != NSModalResponseOK ? @[]
+                                    : open                        ? open.URLs
+                                                                  : @[ panel.URL ]];
+                }];
+}
+
+static rwi_shell *open_window(void *ctx, const rw_app *app, rwi_shell *owner, bool modal);
+
+static void close_window(void *ctx, rwi_shell *s) {
+  NSWindow *window = window_of(s);
+  NSWindow *parent = window.parentWindow;
+  const bool key = window.keyWindow;
+  (void)ctx;
+  [view_of(s) detach];
+  window.delegate = nil;
+  if (window.attachedSheet)
+    [window endSheet:window.attachedSheet];
+  [parent removeChildWindow:window];
+  [window close];
+  if (s->owner && key)
+    [window_of(s->owner) makeKeyAndOrderFront:nil];
+  if (s == g_main)
+    g_main = NULL;
+  rwi_shell_stop(s);
+  CFRelease(((mac_window *)(void *)s)->window);
+  free(s);
+}
+
+static const rwi_platform platform = {.open = open_window,
+                                      .close = close_window,
+                                      .set_title = set_title,
+                                      .set_icon = set_icon,
+                                      .set_fullscreen = set_fullscreen,
+                                      .refresh = refresh,
+                                      .ask_files = ask_files};
+
+/* `ctx` is the delegate of the windows. */
+static rwi_shell *open_window(void *ctx, const rw_app *app, rwi_shell *owner, bool modal) {
+  const rw_clipboard clipboard = {NULL, clipboard_write, clipboard_read};
+  mac_window *w = calloc(1u, sizeof(*w));
+  NSWindow *window;
+  RazorWingsView *view;
+  NSRect frame;
+  if (!w)
+    return NULL;
+  rwi_shell_start(&w->shell, app, owner, &platform, ctx, rwi_apple_wake, NULL);
+  rw_ui_set_clipboard(w->shell.ui, clipboard);
+  if ([NSWorkspace sharedWorkspace].accessibilityDisplayShouldReduceMotion)
+    rw_set_motion(w->shell.ui, false);
+  frame = NSMakeRect(0.0, 0.0, w->shell.app.width, w->shell.app.height);
+  window = [[NSWindow alloc]
+      initWithContentRect:frame
+                styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                          NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
+                  backing:NSBackingStoreBuffered
+                    defer:NO];
+  w->window = CFBridgingRetain(window);
+  window.releasedWhenClosed = NO;
+  window.title = rwi_string(w->shell.title, (int)strlen(w->shell.title));
+  window.contentMinSize = NSMakeSize(w->shell.app.min_width, w->shell.app.min_height);
+  if (!modal)
+    window.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
+  [window center];
+  view = [[RazorWingsView alloc] initWithFrame:frame shell:&w->shell];
+  window.contentView = view;
+  window.delegate = (__bridge id<NSWindowDelegate>)ctx;
+  [window makeFirstResponder:view];
+  if (modal)
+    [window_of(owner) addChildWindow:window ordered:NSWindowAbove];
+  [window makeKeyAndOrderFront:nil];
+  return &w->shell;
+}
+
 /* ---- Application ---- */
 
 @interface RazorWingsDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate>
 @end
 
-@implementation RazorWingsDelegate
+@implementation RazorWingsDelegate {
+  BOOL _syncing; /* sync will be called */
+}
+
+/* Not during an event, because windows may go away. */
+- (void)syncSoon {
+  if (!_syncing)
+    [self performSelector:@selector(sync) withObject:nil afterDelay:0.0];
+  _syncing = YES;
+}
+
+/* Ends [NSApp run] with the main window, so that rw_app_run can return to its caller. */
+- (void)sync {
+  NSEvent *wake;
+  _syncing = NO;
+  if (!g_main || rwi_shell_sync(g_main))
+    return;
+  wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                            location:NSZeroPoint
+                       modifierFlags:0
+                           timestamp:0.0
+                        windowNumber:0
+                             context:nil
+                             subtype:0
+                               data1:0
+                               data2:0];
+  [NSApp stop:nil];
+  [NSApp postEvent:wake atStart:YES];
+}
+
+- (void)requestClose:(rwi_shell *)shell {
+  if (!shell)
+    return;
+  rw_ui_request_close(shell->ui);
+  [view_of(shell) update];
+}
+
+- (BOOL)windowShouldClose:(NSWindow *)window {
+  [self requestClose:((RazorWingsView *)window.contentView).shell];
+  return NO; /* sync does it if the view agrees */
+}
+
+/* From the menu. */
+- (void)quit:(id)sender {
+  (void)sender;
+  [self requestClose:g_main];
+}
+
+/* The system wants to shut down, for example. */
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)application {
+  (void)application;
+  [self requestClose:g_main];
+  return !g_main || rw_ui_should_quit(g_main->ui) ? NSTerminateNow : NSTerminateCancel;
+}
+
+- (void)applicationWillTerminate:(NSNotification *)note {
+  (void)note;
+  if (g_main)
+    close_window(NULL, g_main);
+}
+
+/* A window that has to wait passes the keyboard on. */
+- (void)windowDidBecomeKey:(NSNotification *)note {
+  rwi_shell *shell = ((RazorWingsView *)((NSWindow *)note.object).contentView).shell;
+  for (rwi_shell *s = g_main; shell && shell->blocked && s; s = s->next) {
+    if (s->owner == shell && s->modal)
+      [window_of(s) makeKeyAndOrderFront:nil];
+  }
+}
 
 - (void)windowDidResignKey:(NSNotification *)note {
   [(RazorWingsView *)((NSWindow *)note.object).contentView releaseKeys];
 }
 
-/* Ends [NSApp run], so that rw_app_run can return to its caller. */
-- (void)windowWillClose:(NSNotification *)note {
-  NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
-                                     location:NSZeroPoint
-                                modifierFlags:0
-                                    timestamp:0.0
-                                 windowNumber:0
-                                      context:nil
-                                      subtype:0
-                                        data1:0
-                                        data2:0];
-  (void)note;
-  [NSApp stop:nil];
-  [NSApp postEvent:wake atStart:YES];
+- (void)fullscreenChanged:(NSWindow *)window {
+  RazorWingsView *view = (RazorWingsView *)window.contentView;
+  if (!view.shell)
+    return;
+  rwi_shell_fullscreen(view.shell, is_fullscreen(window));
+  [view update];
+}
+- (void)windowDidEnterFullScreen:(NSNotification *)note {
+  [self fullscreenChanged:note.object];
+}
+- (void)windowDidExitFullScreen:(NSNotification *)note {
+  [self fullscreenChanged:note.object];
 }
 
 @end
 
-static NSMenu *menu_bar(NSString *title) {
-  NSMenu *bar = [[NSMenu alloc] init], *menu = [[NSMenu alloc] init];
+static void sync_soon(void) { [(RazorWingsDelegate *)NSApp.delegate syncSoon]; }
+
+static NSMenuItem *submenu(NSMenu *bar, NSString *title) {
   NSMenuItem *item = [[NSMenuItem alloc] init];
+  item.submenu = [[NSMenu alloc] initWithTitle:title];
+  [bar addItem:item];
+  return item;
+}
+
+static NSMenu *menu_bar(NSString *title, RazorWingsDelegate *delegate) {
+  NSMenu *bar = [[NSMenu alloc] init];
+  NSMenu *menu = submenu(bar, title).submenu;
   [menu addItemWithTitle:[@"Hide " stringByAppendingString:title]
                   action:@selector(hide:)
            keyEquivalent:@"h"];
   [menu addItem:[NSMenuItem separatorItem]];
   /* Closing the window instead of terminating lets rw_app_run return. */
   [menu addItemWithTitle:[@"Quit " stringByAppendingString:title]
-                  action:@selector(performClose:)
-           keyEquivalent:@"q"];
-  item.submenu = menu;
-  [bar addItem:item];
+                  action:@selector(quit:)
+           keyEquivalent:@"q"]
+      .target = delegate;
+  menu = submenu(bar, @"Window").submenu;
+  [menu addItemWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
+  [menu addItemWithTitle:@"Close" action:@selector(performClose:) keyEquivalent:@"w"];
+  NSApp.windowsMenu = menu;
   return bar;
 }
 
@@ -564,55 +847,32 @@ int rw_app_run(const rw_app *app) {
   CFRelease(session);
 
   @autoreleasepool {
-    rwi_shell shell;
-    rw_clipboard clipboard = {NULL, clipboard_write, clipboard_read};
     NSApplication *application = [NSApplication sharedApplication];
     RazorWingsDelegate *delegate = [[RazorWingsDelegate alloc] init];
-    NSRect frame;
-    NSWindow *window;
-    RazorWingsView *view;
-    NSString *title;
-
-    rwi_shell_start(&shell, app, rwi_apple_wake, NULL);
-    rw_ui_set_clipboard(shell.ui, clipboard);
-    if ([NSWorkspace sharedWorkspace].accessibilityDisplayShouldReduceMotion)
-      rw_set_motion(shell.ui, false);
-    title = [NSString stringWithUTF8String:shell.app.title];
-    frame = NSMakeRect(0.0, 0.0, shell.app.width, shell.app.height);
+    rwi_shell *first;
 
     [application setActivationPolicy:NSApplicationActivationPolicyRegular];
     application.delegate = delegate;
-    application.mainMenu = menu_bar(title);
-
-    window = [[NSWindow alloc] initWithContentRect:frame
-                                         styleMask:NSWindowStyleMaskTitled |
-                                                   NSWindowStyleMaskClosable |
-                                                   NSWindowStyleMaskMiniaturizable |
-                                                   NSWindowStyleMaskResizable
-                                           backing:NSBackingStoreBuffered
-                                             defer:NO];
-    window.releasedWhenClosed = NO;
-    window.title = title;
-    window.contentMinSize = NSMakeSize(shell.app.min_width, shell.app.min_height);
-    window.delegate = delegate;
-    [window center];
-
-    view = [[RazorWingsView alloc] initWithFrame:frame shell:&shell];
-    window.contentView = view;
-    [window makeFirstResponder:view];
-    [window makeKeyAndOrderFront:nil];
+    first = open_window((__bridge void *)delegate, app, NULL, false);
+    if (!first)
+      return 1;
+    g_main = first;
+    application.mainMenu = menu_bar(rwi_string(first->title, (int)strlen(first->title)), delegate);
     [application activateIgnoringOtherApps:YES];
     g_on_wake = ^{
-      [view wake];
+      if (!g_main)
+        return;
+      rwi_shell_wake(g_main);
+      for (rwi_shell *s = g_main; s; s = s->next)
+        [view_of(s) update];
     };
-    [view update];
+    [view_of(first) update];
     [application run];
 
     g_on_wake = nil;
-    [view detach];
-    window.delegate = nil;
+    [NSObject cancelPreviousPerformRequestsWithTarget:delegate];
+    close_window(NULL, first);
     application.delegate = nil;
-    rwi_shell_stop(&shell);
   }
   return 0;
 }

@@ -15,6 +15,13 @@ void test_check_str(const char *a, const char *b, const char *file, int line, co
 #define CHECK_INT(a, b) test_check_int((long)(a), (long)(b), __FILE__, __LINE__, #a " == " #b)
 #define CHECK_STR(a, b) test_check_str((a), (b), __FILE__, __LINE__, #a " == " #b)
 
+/* Lines of the built-in font. */
+#define RW_TEXT_H 16
+#define RW_LINE_H 18
+
+/* A font from a string that has the content of a file, together with the built-in one. */
+rw_font *font_from(const char *file, size_t size);
+
 typedef struct driver {
   rw_ui *ui;
   rw_view_fn view;
@@ -45,8 +52,10 @@ void test_drag(void);
 void test_edit(void);
 void test_effect(void);
 void test_effect_gpu(void);
+void test_fields(void);
 void test_font(void);
 void test_ime(void);
+void test_keyboard(void);
 void test_layout(void);
 void test_motion(void);
 void test_paint(void);
@@ -57,7 +66,9 @@ void test_surface(void);
 void test_surface_gl(void);
 void test_text(void);
 void test_ui(void);
+void test_shape(void);
 void test_widgets(void);
+void test_window(void);
 void test_board_0(void);
 void test_board_1(void);
 void test_board_2(void);
@@ -80,7 +91,10 @@ void test_drawing_12(void);
 void test_drawing_13(void);
 void test_drawing_14(void);
 void test_drawing_15(void);
-void test_gallery(void);
+void test_gallery_0(void);
+void test_gallery_1(void);
+void test_gallery_2(void);
+void test_gallery_3(void);
 void test_inspector(void);
 void test_workbench_0(void);
 void test_workbench_1(void);

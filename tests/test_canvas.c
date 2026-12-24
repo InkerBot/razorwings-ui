@@ -47,7 +47,9 @@ static void test_rects(void) {
   rw_canvas_rrect(&cv, (rw_rect){5, 5, 1, 1}, 90, RW_RGB(1, 1, 1), RW_RGB(2, 2, 2));
   rw_canvas_rrect(&cv, (rw_rect){5, 5, 0, -4}, 3, RW_RGB(1, 1, 1), RW_RGB(2, 2, 2));
   CHECK_INT(at(W - 1, H - 1), 0x010101);
-  rw_canvas_text(&cv, -20, -3, "clipped text that is long", 25u, 3, RW_RGB(255, 255, 255));
+  cv.font = rw_font_variant(NULL, 3.0f, 0, false);
+  CHECK_INT(rw_text_width(cv.font, "ab", 2u), 3 * rw_text_width(NULL, "ab", 2u));
+  rw_canvas_text(&cv, -20, -3, "clipped text that is long", 25u, RW_RGB(255, 255, 255));
   CHECK(guards_intact());
 
   cv = canvas(1, RW_PIXEL_BGRX);

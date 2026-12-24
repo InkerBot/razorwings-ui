@@ -30,6 +30,8 @@ static const shot shots[] = {
     {"gallery_forms", gallery_view, &gallery_state, 1, 760, 640, 1.0f, 0, 0},
     {"gallery_data", gallery_view, &gallery_state, 2, 760, 640, 1.0f, 0, 0},
     {"gallery_overlays", gallery_view, &gallery_state, 3, 760, 640, 1.0f, 0, 0},
+    {"gallery_pickers", gallery_view, &gallery_state, 4, 760, 640, 1.0f, 0, 0},
+    {"gallery_files", gallery_view, &gallery_state, 5, 760, 640, 1.0f, 0, 0},
     {"gallery_phone", gallery_view, &gallery_state, 1, 780, 1500, 2.0f, 0, 0},
     {"inspector_list", inspector_view, &inspector_state, 0, 1040, 700, 1.0f, 0, 0},
     {"inspector_split", inspector_view, &inspector_state, 0, 1040, 700, 1.0f, 700, 230},

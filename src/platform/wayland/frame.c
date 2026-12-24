@@ -17,18 +17,18 @@ static const rw_icon icon_restore = {
     10, 10, {0x3fc0, 0x3fc0, 0x2040, 0xffc0, 0xff40, 0x8140, 0x81c0, 0x8100, 0x8100, 0xff00}};
 static const rw_icon icon_minimize = {10, 10, {0, 0, 0, 0, 0, 0, 0, 0, 0xffc0, 0xffc0}};
 
-button rwi_frame_button_at(const wayland *x, int px, int py) {
-  int i = (x->width - 1 - px) / BAR_BUTTON_W;
-  button order[3] = {CLOSE, x->can_maximize ? MAXIMIZE : MINIMIZE,
-                     x->can_maximize ? MINIMIZE : NO_BUTTON};
-  if (px < 0 || px >= x->width || py < 0 || py >= BAR_H || i > 2)
+button rwi_frame_button_at(const window *v, int px, int py) {
+  int i = (v->width - 1 - px) / BAR_BUTTON_W;
+  button order[3] = {CLOSE, v->can_maximize ? MAXIMIZE : MINIMIZE,
+                     v->can_maximize ? MINIMIZE : NO_BUTTON};
+  if (px < 0 || px >= v->width || py < 0 || py >= BAR_H || i > 2)
     return NO_BUTTON;
-  return order[i] == MINIMIZE && !x->can_minimize ? NO_BUTTON : order[i];
+  return order[i] == MINIMIZE && !v->can_minimize ? NO_BUTTON : order[i];
 }
 
-static void paint_bar(wayland *x, buffer *b) {
-  const rw_theme *t = rw_get_theme(x->shell.ui);
-  int s = (int)(ui_scale(x) + 0.55f), w, h, text_w, right; /* rounded like the content */
+static void paint_bar(window *v, buffer *b) {
+  const rw_theme *t = rw_get_theme(v->shell.ui);
+  int s = (int)(ui_scale(v) + 0.55f), w, h, text_w, right; /* rounded like the content */
   rw_canvas cv;
   size_t fit;
 
@@ -36,19 +36,19 @@ static void paint_bar(wayland *x, buffer *b) {
   w = (b->width + s - 1) / s;
   h = (b->height + s - 1) / s;
   cv = rw_canvas_make(b->pixels, b->width, b->height, b->width, s, RW_PIXEL_BGRX);
-  cv.font = rw_get_font(x->shell.ui);
+  cv.font = rw_get_font(v->shell.ui);
   rw_canvas_rect(&cv, (rw_rect){0, 0, w, h}, t->panel | 0xff000000u);
   rw_canvas_rect(&cv, (rw_rect){0, h - 1, w, 1}, t->line);
   right = w;
   for (int i = 0; i < 3; ++i) {
-    button what = rwi_frame_button_at(x, x->width - 1 - i * BAR_BUTTON_W, 0);
+    button what = rwi_frame_button_at(v, v->width - 1 - i * BAR_BUTTON_W, 0);
     const rw_icon *icon = what == CLOSE      ? &icon_close
                           : what == MINIMIZE ? &icon_minimize
-                          : x->maximized     ? &icon_restore
+                          : v->maximized     ? &icon_restore
                                              : &icon_maximize;
-    int from = to_pixels(x, x->width - (i + 1) * BAR_BUTTON_W) / s;
-    bool hot = what == x->bar_hot && (x->bar_down == NO_BUTTON || x->bar_down == what);
-    rw_color color = x->activated ? t->text : t->text_muted;
+    int from = to_pixels(v, v->width - (i + 1) * BAR_BUTTON_W) / s;
+    bool hot = what == v->bar_hot && (v->bar_down == NO_BUTTON || v->bar_down == what);
+    rw_color color = v->activated ? t->text : t->text_muted;
     if (what == NO_BUTTON)
       continue;
     if (hot && what == CLOSE)
@@ -59,78 +59,82 @@ static void paint_bar(wayland *x, buffer *b) {
     rw_canvas_icon(&cv, from + (right - from - 10) / 2, (h - 11) / 2, icon, color);
     right = from;
   }
-  fit = rw_text_fit(cv.font, x->shell.app.title, strlen(x->shell.app.title), right - 16, &text_w);
-  rw_canvas_text(&cv, 10, (h - RW_TEXT_H) / 2, x->shell.app.title, fit, 1,
-                 x->activated ? t->text : t->text_muted);
+  fit = rw_text_fit(cv.font, v->shell.title, strlen(v->shell.title), right - 16, &text_w);
+  rw_canvas_text(&cv, 10, (h - rw_font_text_height(cv.font)) / 2, v->shell.title, fit,
+                 v->activated ? t->text : t->text_muted);
 }
 
-void rwi_frame_show_bar(wayland *x) {
-  int w = to_pixels(x, x->width), h = to_pixels(x, BAR_H);
-  buffer *b = rwi_buffer_find(x->bar_buffers, 2, w, h);
+void rwi_frame_show_bar(window *v) {
+  wayland *x = v->x;
+  int w = to_pixels(v, v->width), h = to_pixels(v, BAR_H);
+  buffer *b = rwi_buffer_find(v->bar_buffers, 2, w, h);
   if (!b || !rwi_buffer_resize(x, b, w, h, false))
     return;
-  paint_bar(x, b);
-  rwi_surface_attach(x, x->bar, b);
-  rwi_surface_damage(x, x->bar, (rw_rect){0, 0, w, h});
-  if (x->bar_viewport)
-    rwi_viewport_set_size(x, x->bar_viewport, x->width, BAR_H);
+  paint_bar(v, b);
+  rwi_surface_attach(x, v->bar, b);
+  rwi_surface_damage(x, v->bar, (rw_rect){0, 0, w, h});
+  if (v->bar_viewport)
+    rwi_viewport_set_size(x, v->bar_viewport, v->width, BAR_H);
   else
-    rwi_wl_send(&x->wl, x->bar, WL_SURFACE_SET_BUFFER_SCALE, "u", x->scale / 120);
-  rwi_surface_commit(x, x->bar);
-  x->bar_dirty = false;
+    rwi_wl_send(&x->wl, v->bar, WL_SURFACE_SET_BUFFER_SCALE, "u", v->scale / 120);
+  rwi_surface_commit(x, v->bar);
+  v->bar_dirty = false;
 }
 
 /* Translucent strips around the window, to resize it: one pixel, stretched. */
-void rwi_frame_show_edges(wayland *x) {
-  int bar = bar_height(x), w = x->width, h = x->height + bar;
+void rwi_frame_show_edges(window *v) {
+  wayland *x = v->x;
+  int bar = bar_height(v), w = v->width, h = v->height + bar;
   rw_rect at[4] = {{-EDGE, -bar - EDGE, w + 2 * EDGE, EDGE},
-                   {-EDGE, x->height, w + 2 * EDGE, EDGE},
+                   {-EDGE, v->height, w + 2 * EDGE, EDGE},
                    {-EDGE, -bar, EDGE, h},
                    {w, -bar, EDGE, h}};
-  bool visible = bar > 0 && !x->maximized && !x->tiled;
-  if (!x->edges[0])
+  bool visible = bar > 0 && !v->maximized && !v->tiled;
+  if (!v->edges[0])
     return;
-  if (!x->edge_buffer.id) {
-    if (!rwi_buffer_resize(x, &x->edge_buffer, 1, 1, true))
+  if (!v->edge_buffer.id) {
+    if (!rwi_buffer_resize(x, &v->edge_buffer, 1, 1, true))
       return;
-    x->edge_buffer.pixels[0] = EDGE_COLOR;
+    v->edge_buffer.pixels[0] = EDGE_COLOR;
   }
   for (int i = 0; i < 4; ++i) {
-    rwi_surface_attach(x, x->edges[i], visible ? &x->edge_buffer : NULL);
-    rwi_surface_damage(x, x->edges[i], (rw_rect){0, 0, 1, 1});
-    rwi_viewport_set_size(x, x->edge_viewports[i], at[i].w, at[i].h);
-    rwi_wl_send(&x->wl, x->edge_subsurfaces[i], WL_SUBSURFACE_SET_POSITION, "uu", at[i].x, at[i].y);
-    rwi_surface_commit(x, x->edges[i]);
+    rwi_surface_attach(x, v->edges[i], visible ? &v->edge_buffer : NULL);
+    rwi_surface_damage(x, v->edges[i], (rw_rect){0, 0, 1, 1});
+    rwi_viewport_set_size(x, v->edge_viewports[i], at[i].w, at[i].h);
+    rwi_wl_send(&x->wl, v->edge_subsurfaces[i], WL_SUBSURFACE_SET_POSITION, "uu", at[i].x, at[i].y);
+    rwi_surface_commit(x, v->edges[i]);
   }
 }
 
-static uint32_t create_subsurface(wayland *x, uint32_t surface) {
+static uint32_t create_subsurface(window *v, uint32_t surface) {
+  wayland *x = v->x;
   uint32_t id = rwi_wl_new(&x->wl, WL_SUBSURFACE);
   rwi_wl_send(&x->wl, x->subcompositor, WL_SUBCOMPOSITOR_GET_SUBSURFACE, "uuu", id, surface,
-              x->surface);
+              v->surface);
   return id;
 }
 
-void rwi_frame_create(wayland *x) {
-  if (x->bar || !x->subcompositor)
+void rwi_frame_create(window *v) {
+  wayland *x = v->x;
+  if (v->bar || !x->subcompositor)
     return;
-  x->bar = rwi_surface_create(x);
-  x->bar_subsurface = create_subsurface(x, x->bar);
-  x->bar_viewport = x->fractional_scale ? rwi_surface_attach_viewport(x, x->bar) : 0u;
-  rwi_wl_send(&x->wl, x->bar_subsurface, WL_SUBSURFACE_SET_POSITION, "uu", 0u, -BAR_H);
+  v->bar = rwi_surface_create(x);
+  v->bar_subsurface = create_subsurface(v, v->bar);
+  v->bar_viewport = v->fractional_scale ? rwi_surface_attach_viewport(x, v->bar) : 0u;
+  rwi_wl_send(&x->wl, v->bar_subsurface, WL_SUBSURFACE_SET_POSITION, "uu", 0u, -BAR_H);
   for (int i = 0; i < 4 && x->viewporter; ++i) {
-    x->edges[i] = rwi_surface_create(x);
-    x->edge_subsurfaces[i] = create_subsurface(x, x->edges[i]);
-    x->edge_viewports[i] = rwi_surface_attach_viewport(x, x->edges[i]);
+    v->edges[i] = rwi_surface_create(x);
+    v->edge_subsurfaces[i] = create_subsurface(v, v->edges[i]);
+    v->edge_viewports[i] = rwi_surface_attach_viewport(x, v->edges[i]);
   }
 }
 
-uint32_t rwi_frame_edges_at(const wayland *x, int px, int py) {
-  int h = x->height + bar_height(x), corner = 2 * EDGE;
-  bool top = py < 0, bottom = py >= h, left = px < 0, right = px >= x->width;
+uint32_t rwi_frame_edges_at(const window *v, int px, int py) {
+  int h = v->height + bar_height(v), corner = 2 * EDGE;
+  bool top = py < 0, bottom = py >= h, left = px < 0, right = px >= v->width;
   if (top || bottom) { /* corners are longer than the frame is wide */
     left = px < corner;
-    right = px >= x->width - corner;
+    right = px >= v->width - corner;
   } else {
     top = py < corner - EDGE;
     bottom = py >= h - corner + EDGE;
@@ -138,55 +142,58 @@ uint32_t rwi_frame_edges_at(const wayland *x, int px, int py) {
   return (top ? 1u : 0u) | (bottom ? 2u : 0u) | (left ? 4u : 0u) | (right ? 8u : 0u);
 }
 
-void rwi_frame_locate(const wayland *x, uint32_t surface, int *px, int *py) {
-  if (surface == x->edges[0] || surface == x->edges[1] || surface == x->edges[2])
+void rwi_frame_locate(const window *v, uint32_t surface, int *px, int *py) {
+  if (surface == v->edges[0] || surface == v->edges[1] || surface == v->edges[2])
     *px -= EDGE;
-  if (surface == x->edges[3])
-    *px += x->width;
-  if (surface == x->edges[0])
+  if (surface == v->edges[3])
+    *px += v->width;
+  if (surface == v->edges[0])
     *py -= EDGE;
-  if (surface == x->edges[1])
-    *py += x->height + bar_height(x);
+  if (surface == v->edges[1])
+    *py += v->height + bar_height(v);
 }
 
-static void press_button(wayland *x, button what) {
+static void press_button(window *v, button what) {
+  wayland *x = v->x;
   switch (what) {
   case CLOSE:
-    x->running = false;
+    rw_ui_request_close(v->shell.ui);
     break;
   case MAXIMIZE:
-    if (x->can_maximize)
-      rwi_wl_send(&x->wl, x->toplevel,
-                  x->maximized ? XDG_TOPLEVEL_UNSET_MAXIMIZED : XDG_TOPLEVEL_SET_MAXIMIZED, "");
+    if (v->can_maximize)
+      rwi_wl_send(&x->wl, v->toplevel,
+                  v->maximized ? XDG_TOPLEVEL_UNSET_MAXIMIZED : XDG_TOPLEVEL_SET_MAXIMIZED, "");
     break;
   case MINIMIZE:
-    rwi_wl_send(&x->wl, x->toplevel, XDG_TOPLEVEL_SET_MINIMIZED, "");
+    rwi_wl_send(&x->wl, v->toplevel, XDG_TOPLEVEL_SET_MINIMIZED, "");
     break;
   case NO_BUTTON:
     break;
   }
 }
 
-void rwi_frame_press(wayland *x, uint32_t serial) {
+void rwi_frame_press(window *v, uint32_t serial) {
+  wayland *x = v->x;
   uint64_t now = rwi_now_ms();
-  x->bar_down = rwi_frame_button_at(x, x->pointer_x, x->pointer_y);
-  x->bar_dirty = true;
-  if (x->bar_down != NO_BUTTON)
+  v->bar_down = rwi_frame_button_at(v, x->pointer_x, x->pointer_y);
+  v->bar_dirty = true;
+  if (v->bar_down != NO_BUTTON)
     return;
-  if (now - x->bar_clicked_at < DOUBLE_CLICK_MS) {
-    x->bar_clicked_at = 0u;
-    press_button(x, MAXIMIZE);
+  if (now - v->bar_clicked_at < DOUBLE_CLICK_MS) {
+    v->bar_clicked_at = 0u;
+    press_button(v, MAXIMIZE);
   } else {
-    x->bar_clicked_at = now;
-    rwi_wl_send(&x->wl, x->toplevel, XDG_TOPLEVEL_MOVE, "uu", x->seat, serial);
+    v->bar_clicked_at = now;
+    rwi_wl_send(&x->wl, v->toplevel, XDG_TOPLEVEL_MOVE, "uu", x->seat, serial);
   }
 }
 
-void rwi_frame_release(wayland *x) {
-  if (x->bar_down != NO_BUTTON && x->bar_down == rwi_frame_button_at(x, x->pointer_x, x->pointer_y))
-    press_button(x, x->bar_down);
-  x->bar_down = NO_BUTTON;
-  x->bar_dirty = true;
+void rwi_frame_release(window *v) {
+  wayland *x = v->x;
+  if (v->bar_down != NO_BUTTON && v->bar_down == rwi_frame_button_at(v, x->pointer_x, x->pointer_y))
+    press_button(v, v->bar_down);
+  v->bar_down = NO_BUTTON;
+  v->bar_dirty = true;
 }
 
 /* ---- Cursor ---- */
@@ -231,7 +238,7 @@ static void paint_cursor(buffer *b, int scale, const rw_icon *icon) {
 
 static void set_cursor(wayland *x, int cursor) {
   static const uint8_t shapes[CURSORS] = {1, 4, 9, 26, 27, 16, 17, 15, 29, 28};
-  int scale = (x->scale + 119) / 120;
+  int scale = (x->pointed->scale + 119) / 120;
   buffer *b = &x->cursors[cursor];
   if (!x->pointer || cursor == x->cursor)
     return;
@@ -257,9 +264,10 @@ static void set_cursor(wayland *x, int cursor) {
 }
 
 void rwi_cursor_update(wayland *x) {
-  uint32_t edges = x->over == EDGES ? rwi_frame_edges_at(x, x->pointer_x, x->pointer_y) : 0u;
+  uint32_t edges =
+      x->over == EDGES ? rwi_frame_edges_at(x->pointed, x->pointer_x, x->pointer_y) : 0u;
   if (x->over == CONTENT)
-    set_cursor(x, (int)rw_ui_get_cursor(x->shell.ui));
+    set_cursor(x, (int)rw_ui_get_cursor(x->pointed->shell.ui));
   else if (edges == 5u || edges == 10u)
     set_cursor(x, CURSOR_NWSE);
   else if (edges == 6u || edges == 9u)

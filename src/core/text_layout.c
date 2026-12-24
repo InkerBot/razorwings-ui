@@ -1,6 +1,5 @@
 /* Text layout: lines that are kept, and only laid out again where the text has changed. */
 #include "internal.h"
-#include "metrics.h"
 
 #include <limits.h>
 #include <stdlib.h>
@@ -24,33 +23,12 @@ static rw_text_span *spans_in(kept *k) {
 }
 static char *text_in(kept *k) { return (char *)(spans_in(k) + k->span_cap); }
 
-/* ---- Characters ---- */
-
 static bool is_continuation(char c) { return ((unsigned char)c & 0xc0u) == 0x80u; }
 
-static bool is_attached(const char *text, int len, int pos) {
-  const char *p = text + pos;
-  return (unsigned char)*p >= 0xe0u && rw_is_zero_width(rw_utf8_next(&p, text + len));
-}
-
-int rw_char_next(const char *text, int len, int pos) {
-  do {
-    if (pos < len)
-      ++pos;
-    while (pos < len && is_continuation(text[pos]))
-      ++pos;
-  } while (pos < len && is_attached(text, len, pos));
-  return pos;
-}
-
-int rw_char_prev(const char *text, int len, int pos) {
-  do {
-    if (pos > 0)
-      --pos;
-    while (pos > 0 && is_continuation(text[pos]))
-      --pos;
-  } while (pos > 0 && is_attached(text, len, pos));
-  return pos;
+/* The way text.c and line.c want it. */
+static rwi_text text_of(const rw_text_layout *t) {
+  rwi_text s = {t->text, t->len, t->font, t->spans, t->span_count};
+  return s;
 }
 
 /* ---- Laying out ---- */
@@ -78,10 +56,10 @@ static int same_end(const char *a_end, const char *b_end, int n) {
 
 static bool same_look(const rw_text_span *a, const rw_text_span *b) {
   return a->len == b->len && a->color == b->color && a->font == b->font && a->bold == b->bold &&
-         a->underline == b->underline && a->link == b->link;
+         a->italic == b->italic && a->underline == b->underline && a->link == b->link;
 }
 
-static bool is_wider(const rw_text_span *s) { return s->font != NULL || s->bold; }
+static bool is_wider(const rw_text_span *s) { return s->font != NULL || s->bold || s->italic; }
 
 /* Makes room without losing what is there. */
 static kept *reserve(void **slot, int lines, int spans, int text) {
@@ -121,38 +99,70 @@ static void take_spans(rw_ui *ui, const char *text, int len, const rw_text_opts 
   }
 }
 
-/* Lays out from line `first` on. Returns the first of the old lines that are still right, but for
- * having moved: those after a change that begins `changed_end` bytes into the text. */
-static int lay_out(rw_ui *ui, const kept *old, const rw_text_layout *t, int max_w, int first,
+/* The paragraph around a position: where it begins, and its direction. */
+static int paragraph_of(const rw_text_layout *t, int pos, bool *rtl) {
+  int start = pos;
+  const char *stop = memchr(t->text + pos, '\n', (size_t)(t->len - pos));
+  while (start > 0 && t->text[start - 1] != '\n')
+    --start;
+  *rtl = rwi_bidi_base(t->text + start,
+                       (size_t)((stop ? stop : t->text + t->len) - t->text - start)) == 1;
+  return start;
+}
+
+/* Lays out from line `*first` on, or from an earlier one if necessary. Returns the first of the old
+ * lines that are still right, but for having moved: those after a change that begins `changed_end`
+ * bytes into the text. */
+static int lay_out(rw_ui *ui, const kept *old, const rw_text_layout *t, int max_w, int *first,
                    int changed_end) {
   const rw_text_row *lines = old ? old->t.rows : NULL;
-  int old_count = old ? old->t.row_count : 0, moved = old ? t->len - old->t.len : 0, next = first;
-  int from = first > 0 ? lines[first].start : 0, end;
-  bool styled = t->span_count > 0;
-  rw_wrap w = rw_wrap_make(t->font, t->text + from, (size_t)(t->len - from),
-                           max_w > 0 ? max_w : INT_MAX / 2);
+  int old_count = old ? old->t.row_count : 0, moved = old ? t->len - old->t.len : 0, next;
+  int start = *first > 0 ? lines[*first].start : 0, paragraph;
+  const rwi_text s = text_of(t);
+  bool rtl;
   ui->fresh.count = 0;
   if (max_w == RW_ONE_LINE) {
-    rw_text_row *line = RWI_PUSH(ui->fresh);
-    *line = (rw_text_row){0, t->len, 0};
-    for (int at = 0; at < t->len; at = end) {
-      const rwi_metrics m = rwi_metrics_at(t, at, &end);
-      for (const char *p = t->text + at; p < t->text + end;)
-        line->w += rwi_advance(&m, rwi_next_char(&p, t->text + end));
-    }
+    rtl = rwi_bidi_base(t->text, (size_t)t->len) == 1;
+    *RWI_PUSH(ui->fresh) =
+        (rw_text_row){0, t->len, rwi_round_up(rwi_line_width(&s, 0, t->len, rtl)), rtl};
     return old_count;
   }
-  while (styled ? rwi_wrap_styled(&w, t) : rw_wrap_next(&w)) {
-    int start = (int)(w.line - t->text);
-    if (start >= changed_end) {
-      while (next < old_count && lines[next].start + moved < start)
+  paragraph = paragraph_of(t, start, &rtl);
+  while (*first > 0 && lines[*first].start > paragraph && lines[*first - 1].rtl != rtl)
+    start = lines[--*first].start; /* the change has turned all of it around */
+  next = *first;
+  while (start >= 0) {
+    int from = start, end, w;
+    if (from >= changed_end) {
+      while (next < old_count && lines[next].start + moved < from)
         ++next;
-      if (next < old_count && lines[next].start + moved == start)
+      if (next < old_count && lines[next].start + moved == from && lines[next].rtl == rtl)
         return next;
     }
-    *RWI_PUSH(ui->fresh) = (rw_text_row){start, start + (int)w.len, w.width};
+    end = rwi_break_line(&s, from, max_w > 0 ? max_w : INT_MAX, rtl, &start, &w);
+    *RWI_PUSH(ui->fresh) = (rw_text_row){from, end, rwi_round_up(w), rtl};
+    if (start > 0 && t->text[start - 1] == '\n')
+      (void)paragraph_of(t, start, &rtl);
   }
   return old_count;
+}
+
+/* Lines are as high as the largest font needs. */
+static void measure_lines(rw_text_layout *t) {
+  const rw_font *f = rwi_font(t->font);
+  int below = f->text_h - f->baseline;
+  t->line_h = f->line_h;
+  t->baseline = f->baseline;
+  for (int i = 0; i < t->span_count; ++i) {
+    f = t->spans[i].font;
+    if (!f)
+      continue;
+    t->line_h = rwi_max(t->line_h, f->line_h);
+    t->baseline = rwi_max(t->baseline, f->baseline);
+    below = rwi_max(below, f->text_h - f->baseline);
+  }
+  t->text_h = t->baseline + below;
+  t->line_h = rwi_max(t->line_h, t->text_h);
 }
 
 const rw_text_layout *rw_layout_text(rw_ui *ui, rw_id id, const char *text, size_t size,
@@ -187,7 +197,7 @@ const rw_text_layout *rw_layout_text(rw_ui *ui, rw_id id, const char *text, size
   t.font = ui->font;
   t.spans = ui->spans.at;
   t.span_count = ui->spans.count;
-  rest = lay_out(ui, k, &t, o.w, first, changed_end);
+  rest = lay_out(ui, k, &t, o.w, &first, changed_end);
   kept_lines = k ? k->t.row_count - rest : 0;
   moved = k ? len - k->t.len : 0;
   count = first + ui->fresh.count + kept_lines;
@@ -209,7 +219,9 @@ const rw_text_layout *rw_layout_text(rw_ui *ui, rw_id id, const char *text, size
 
   for (int i = 0; i < count; ++i)
     t.w = rwi_max(t.w, lines[i].w);
-  t.h = count * RW_LINE_H - (RW_LINE_H - RW_TEXT_H);
+  t.align_w = o.w > 0 ? rwi_max(o.w, t.w) : t.w;
+  measure_lines(&t);
+  t.h = (count - 1) * t.line_h + t.text_h;
   t.row_count = count;
   t.rows = lines;
   t.spans = spans_in(k);
@@ -221,35 +233,14 @@ const rw_text_layout *rw_layout_text(rw_ui *ui, rw_id id, const char *text, size
 
 /* ---- Positions and places ---- */
 
-/* The first span that ends after `pos`. */
-static int span_at(const rw_text_layout *t, int pos) {
-  int lo = 0, hi = t->span_count;
-  while (lo < hi) {
-    int mid = (lo + hi) / 2;
-    if (t->spans[mid].len > pos)
-      hi = mid;
-    else
-      lo = mid + 1;
-  }
-  return lo;
+/* How far a line is moved to the right. */
+static int offset_of(const rw_text_layout *t, const rw_text_row *row) {
+  return row->rtl ? t->align_w - row->w : 0;
 }
 
-rwi_metrics rwi_metrics_at(const rw_text_layout *t, int pos, int *end) {
-  int i = span_at(t, pos);
-  const rw_text_span *s = i < t->span_count ? &t->spans[i] : NULL;
-  *end = s ? s->len : t->len;
-  return rwi_metrics_of(s && s->font ? s->font : t->font, s && s->bold);
-}
-
-static int width(const rw_text_layout *t, int from, int to) {
-  int w = 0, end;
-  for (; from < to; from = end) {
-    const rwi_metrics m = rwi_metrics_at(t, from, &end);
-    end = rwi_min(end, to);
-    for (const char *p = t->text + from; p < t->text + end;)
-      w += rwi_advance(&m, rwi_next_char(&p, t->text + end));
-  }
-  return w;
+static rwi_line line_of(const rw_text_layout *t, const rw_text_row *row) {
+  const rwi_text s = text_of(t);
+  return rwi_line_of(&s, row->start, row->end, row->rtl);
 }
 
 int rw_text_row_of(const rw_text_layout *t, int pos) {
@@ -265,104 +256,215 @@ int rw_text_row_of(const rw_text_layout *t, int pos) {
 }
 
 rw_rect rw_text_caret(const rw_text_layout *t, int pos) {
+  const rwi_text s = text_of(t);
   int i = rw_text_row_of(t, pos);
-  const rw_text_row *line = &t->rows[i];
-  return (rw_rect){width(t, line->start, rwi_min(pos, line->end)), i * RW_LINE_H, 2, RW_TEXT_H};
-}
-
-/* The character of a line that `x` is on, or its end; and where it begins and ends. */
-static int char_at(const rw_text_layout *t, const rw_text_row *line, int x, int *left, int *right) {
-  int pos = line->start;
-  *left = *right = 0;
-  while (pos < line->end) {
-    int next = rwi_min(rw_char_next(t->text, t->len, pos), line->end);
-    *right = *left + width(t, pos, next);
-    if (x < *right)
-      break;
-    *left = *right;
-    pos = next;
-  }
-  return pos;
+  const rw_text_row *row = &t->rows[i];
+  const rwi_line line = line_of(t, row);
+  int x = rwi_round(rwi_line_x(&s, &line, row->end, pos)) + offset_of(t, row);
+  return (rw_rect){x, i * t->line_h, 2, t->text_h};
 }
 
 int rw_text_at(const rw_text_layout *t, int x, int y) {
-  int i = y / RW_LINE_H, left, right, pos;
+  const rwi_text s = text_of(t);
+  int i = y / t->line_h, left, right, pos;
+  const rw_text_row *row;
+  const rwi_unit *u;
+  rwi_line line;
+  bool rtl;
   if (y < 0)
     return 0;
   if (i >= t->row_count)
     return t->len;
-  pos = char_at(t, &t->rows[i], x, &left, &right);
-  return pos < t->rows[i].end && x >= left + (right - left) / 2
-             ? rwi_min(rw_char_next(t->text, t->len, pos), t->rows[i].end)
+  row = &t->rows[i];
+  line = line_of(t, row);
+  if (line.count == 0)
+    return row->start;
+  x = (x - offset_of(t, row)) * RWI_ONE;
+  if (x < 0) {
+    u = &line.units[0];
+    return u->rtl ? u->end : u->start;
+  }
+  pos = rwi_line_at(&s, &line, x, &left, &right, &rtl);
+  if (pos < 0) {
+    u = &line.units[line.count - 1];
+    return u->rtl ? u->start : u->end;
+  }
+  return (x >= left + (right - left) / 2) != rtl
+             ? rwi_min(rw_char_next(t->text, t->len, pos), row->end)
              : pos;
 }
 
 int rw_text_hit(const rw_text_layout *t, int x, int y) {
-  int i = y / RW_LINE_H, left, right, pos;
-  if (x < 0 || y < 0 || i >= t->row_count)
+  const rwi_text s = text_of(t);
+  int i = y / t->line_h, left, right;
+  rwi_line line;
+  bool rtl;
+  if (y < 0 || i >= t->row_count)
     return -1;
-  pos = char_at(t, &t->rows[i], x, &left, &right);
-  return pos < t->rows[i].end ? pos : -1;
+  line = line_of(t, &t->rows[i]);
+  return rwi_line_at(&s, &line, (x - offset_of(t, &t->rows[i])) * RWI_ONE, &left, &right, &rtl);
+}
+
+/* Goes through the pieces of a line that a range covers, from left to right. The first call needs
+ * an
+ * `*i` of 0. */
+static bool next_piece(const rw_text_layout *t, const rwi_line *line, int from, int to, int *i,
+                       int *left, int *right) {
+  const rwi_text s = text_of(t);
+  bool found = false;
+  for (; *i < line->count; ++*i) {
+    int x, w;
+    if (!rwi_unit_range(&s, &line->units[*i], from, to, &x, &w)) {
+      if (found)
+        break;
+      continue;
+    }
+    if (found && x > *right)
+      break;
+    *left = found ? *left : x;
+    *right = x + w;
+    found = true;
+  }
+  return found;
 }
 
 rw_rect rw_text_range(const rw_text_layout *t, int line, int from, int to) {
-  const rw_text_row *l = &t->rows[line];
-  rw_rect r = {0, line * RW_LINE_H, 0, RW_LINE_H};
-  from = rwi_clamp(from, l->start, l->end);
-  to = rwi_clamp(to, l->start, l->end);
+  const rw_text_row *row = &t->rows[line];
+  rw_rect r = {0, line * t->line_h, 0, t->line_h};
+  from = rwi_clamp(from, row->start, row->end);
+  to = rwi_clamp(to, row->start, row->end);
   if (from < to) {
-    r.x = width(t, l->start, from);
-    r.w = from == l->start && to == l->end ? l->w : width(t, from, to);
+    const rwi_line l = line_of(t, row);
+    int left, right, end = -1;
+    for (int i = 0; next_piece(t, &l, from, to, &i, &left, &right);) {
+      r.x = end < 0 ? rwi_round(left) : r.x;
+      end = rwi_round(right);
+    }
+    r.w = rwi_max(end - r.x, 0);
+    r.x += offset_of(t, row);
   }
   return r;
 }
 
 /* ---- Drawing ---- */
 
-/* The first line that can be seen if the text begins at `y`, and the one after the last. Accents
- * reach above a line and shadows below it. */
+/* The first line that can be seen if the text begins at `y`, and the one after the last. Letters
+ * can reach above and below their line. */
 static int visible_lines(const rw_ui *ui, const rw_text_layout *t, int y, int *end) {
-  int above = ui->clip.y - y - 2, below = ui->clip.y + ui->clip.h - y + 8;
-  *end = rwi_clamp((below + RW_LINE_H - 1) / RW_LINE_H, 0, t->row_count);
-  return above > 0 ? rwi_min(above / RW_LINE_H, *end) : 0;
+  const int beyond = t->text_h / 2;
+  int above = ui->clip.y - y - beyond, below = ui->clip.y + ui->clip.h - y + beyond;
+  *end = rwi_clamp((below + t->line_h - 1) / t->line_h, 0, t->row_count);
+  return above > 0 ? rwi_min(above / t->line_h, *end) : 0;
+}
+
+/* Just below the letters. */
+static rw_rect underline_of(const rw_text_layout *t, int left, int right, int y) {
+  return (rw_rect){left, y + t->baseline + 2, right - left - 1, rwi_max(t->text_h / 16, 1)};
 }
 
 void rw_draw_text_range(rw_ui *ui, int x, int y, rw_color color, const rw_text_layout *t, int from,
                         int to, bool underline) {
-  int end, i = visible_lines(ui, t, y, &end);
-  for (i = rwi_max(i, rw_text_row_of(t, from)); i < end && t->rows[i].start < to; ++i) {
-    rw_rect r = rw_text_range(t, i, from, to);
-    if (r.w > 0)
-      rw_draw_rect(ui,
-                   underline ? (rw_rect){x + r.x, y + r.y + RW_TEXT_H, r.w - 1, 1}
-                             : (rw_rect){x + r.x, y + r.y - 1, r.w, r.h},
-                   color);
+  int end, n = visible_lines(ui, t, y, &end);
+  for (n = rwi_max(n, rw_text_row_of(t, from)); n < end && t->rows[n].start < to; ++n) {
+    const rw_text_row *row = &t->rows[n];
+    const rwi_line line = line_of(t, row);
+    const int dx = x + offset_of(t, row), top = y + n * t->line_h;
+    int left, right;
+    for (int i = 0; next_piece(t, &line, from, rwi_min(to, row->end), &i, &left, &right);) {
+      int x0 = dx + rwi_round(left), x1 = dx + rwi_round(right);
+      if (x1 > x0)
+        rw_draw_rect(ui,
+                     underline ? underline_of(t, x0, x1, top)
+                               : (rw_rect){x0, top - 1, x1 - x0, t->line_h},
+                     color);
+    }
+  }
+}
+
+/* The first span that ends after `pos`. */
+static int span_at(const rw_text_layout *t, int pos) {
+  int lo = 0, hi = t->span_count;
+  while (lo < hi) {
+    int mid = (lo + hi) / 2;
+    if (t->spans[mid].len > pos)
+      hi = mid;
+    else
+      lo = mid + 1;
+  }
+  return lo;
+}
+
+/* Units next to each other that belong together: the same font, direction and color. */
+static void draw_spans(rw_ui *ui, int x, int y, rw_color color, const rw_text_layout *t,
+                       const rwi_line *line) {
+  static const rw_text_span plain = {0};
+  const rwi_text s = text_of(t);
+  for (int i = 0, last; i < line->count; i = last + 1) {
+    const rwi_unit *u = &line->units[i];
+    int from = u->start, to = u->end, x0, w;
+    last = i;
+    while (last + 1 < line->count && line->units[last + 1].font == u->font &&
+           line->units[last + 1].rtl == u->rtl &&
+           (u->rtl ? line->units[last + 1].end == from : line->units[last + 1].start == to)) {
+      ++last;
+      from = u->rtl ? line->units[last].start : from;
+      to = u->rtl ? to : line->units[last].end;
+    }
+    for (int k = span_at(t, from), at = from; at < to; ++k) {
+      const rw_text_span *span = k < t->span_count ? &t->spans[k] : &plain;
+      const int end = span == &plain ? to : rwi_min(span->len, to);
+      const rw_color c = span->color  ? span->color
+                         : span->link ? ui->theme.tone[RW_TONE_ACCENT].fg
+                                      : color;
+      int first = -1, left = INT_MAX, right = 0;
+      rwi_run run = {.font = u->font, .direction = u->rtl ? RWI_ALL_RTL : RWI_ALL_LTR};
+      for (int n = i; n <= last; ++n) { /* only the units that it is in */
+        const rwi_unit *v = &line->units[n];
+        if (!rwi_unit_range(&s, v, at, end, &x0, &w))
+          continue;
+        if (first < 0) {
+          first = n;
+          run.start = v->start;
+          run.end = v->end;
+          run.x = v->x;
+        }
+        run.start = rwi_min(run.start, v->start);
+        run.end = rwi_max(run.end, v->end);
+        run.w = v->x + v->w - run.x;
+        left = rwi_min(left, x0);
+        right = rwi_max(right, x0 + w);
+      }
+      if (first >= 0) {
+        run.from = at;
+        run.to = end;
+        rwi_draw_run(ui, x, y + t->baseline - u->font->baseline, c, t->text, &run);
+        left = x + rwi_round(left);
+        right = x + rwi_round(right);
+        if ((span->underline || span->link) && right > left + 1)
+          rw_draw_rect(ui, underline_of(t, left, right, y), c);
+      }
+      at = end;
+    }
   }
 }
 
 void rw_draw_text_layout(rw_ui *ui, int x, int y, rw_color color, const rw_text_layout *t) {
   int end;
   for (int i = visible_lines(ui, t, y, &end); i < end; ++i) {
-    const rw_text_row *line = &t->rows[i];
-    int at = line->start, left = x, top = y + i * RW_LINE_H, k;
+    const rw_text_row *row = &t->rows[i];
+    const int left = x + offset_of(t, row), top = y + i * t->line_h;
     if (t->span_count == 0) {
-      rwi_draw_text(ui, x, top, line->w, color, t->text + at, (size_t)(line->end - at));
-      continue;
-    }
-    for (k = span_at(t, at); at < line->end; ++k) {
-      static const rw_text_span plain = {0};
-      const rw_text_span *s = k < t->span_count ? &t->spans[k] : &plain;
-      int to = s == &plain ? line->end : rwi_min(s->len, line->end), w = width(t, at, to);
-      rw_color c = s->color ? s->color : s->link ? ui->theme.tone[RW_TONE_ACCENT].fg : color;
-      if (s->font || s->bold)
-        rwi_draw_text_styled(ui, left, top, w, c, s->font ? s->font : t->font, s->bold,
-                             t->text + at, (size_t)(to - at));
-      else
-        rwi_draw_text(ui, left, top, w, c, t->text + at, (size_t)(to - at));
-      if ((s->underline || s->link) && w > 1)
-        rw_draw_rect(ui, (rw_rect){left, top + RW_TEXT_H, w - 1, 1}, c);
-      left += w;
-      at = to;
+      const rwi_run run = {.font = t->font,
+                           .direction = row->rtl ? RWI_RTL_PARAGRAPH : RWI_LTR_PARAGRAPH,
+                           .start = row->start,
+                           .end = row->end,
+                           .from = row->start,
+                           .to = row->end,
+                           .w = row->w * RWI_ONE};
+      rwi_draw_run(ui, left, top, color, t->text, &run);
+    } else {
+      const rwi_line line = line_of(t, row);
+      draw_spans(ui, left, top, color, t, &line);
     }
   }
 }

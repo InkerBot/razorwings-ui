@@ -50,10 +50,10 @@ rw_ui *rw_ui_create(void) {
   rw_ui *ui = rwi_alloc(sizeof(*ui));
   ui->frame_gap = RWI_FRAME_MS;
   ui->theme = rw_theme_dark;
-  ui->font = &rw_font_block;
   ui->auto_scale = 1;
   ui->px_w = 960;
   ui->px_h = 640;
+  rw_set_font(ui, NULL);
   update_scale(ui);
   return ui;
 }
@@ -62,6 +62,7 @@ void rw_ui_destroy(rw_ui *ui) {
   if (!ui)
     return;
   rwi_free_states(ui);
+  rwi_windows_free(ui);
   if (ui->effects)
     ui->effects->free(ui);
   for (int i = 0; i < ui->events.count; ++i)
@@ -69,6 +70,8 @@ void rw_ui_destroy(rw_ui *ui) {
   free(ui->composition);
   free(ui->around.at);
   free(ui->clip_text);
+  rw_font_free(ui->own_font);
+  free(ui->fonts.at);
   free(ui->events.at);
   free(ui->cells);
   free(ui->shown);
@@ -79,6 +82,8 @@ void rw_ui_destroy(rw_ui *ui) {
   free(ui->hits.at);
   free(ui->regions.at);
   free(ui->tab_stops.at);
+  free(ui->groups.at);
+  free(ui->options.at);
   free(ui->ids.at);
   free(ui->clips.at);
   free(ui->opacities.at);
@@ -139,24 +144,34 @@ void rw_set_theme(rw_ui *ui, const rw_theme *theme) {
 const rw_theme *rw_get_theme(const rw_ui *ui) { return &ui->theme; }
 
 void rw_set_font(rw_ui *ui, const rw_font *font) {
-  ui->font = font ? font : &rw_font_block;
+  if (!font && !ui->own_font) {
+    static const rw_font_desc built_in = {.no_system_fonts = true};
+    ui->own_font = rw_font_create(&built_in);
+  }
+  if (ui->fonts.count == 0)
+    ui->font = font ? font : ui->own_font;
+  else
+    ui->fonts.at[0] = font ? font : ui->own_font; /* once all of them are popped */
   rw_ui_invalidate(ui);
+}
+
+void rw_font_push(rw_ui *ui, const rw_font *font) {
+  *RWI_PUSH(ui->fonts) = ui->font;
+  ui->font = font ? font : ui->font;
+}
+
+void rw_font_pop(rw_ui *ui) {
+  if (ui->fonts.count > 0)
+    ui->font = ui->fonts.at[--ui->fonts.count];
+  else
+    rwi_misuse("rw_font_pop without rw_font_push");
 }
 
 const rw_font *rw_get_font(const rw_ui *ui) { return ui->font; }
 
 void rw_ui_set_gpu(rw_ui *ui, bool on) { ui->gpu_wanted = on; }
-const struct rwi_display_functions *rwi_display_functions_of(const rw_ui *ui) {
-#ifdef __ANDROID__
-  /* Once the CPU has drawn into a window, the GPU cannot any more. So here it counts whether there
-   * is OpenGL in the app at all: this is NULL if not. */
-  extern const struct rwi_display_functions rwi_display_gpu __attribute__((weak));
-  (void)ui;
-  return &rwi_display_gpu;
-#else
-  return ui->display_functions;
-#endif
-}
+bool rwi_ui_wants_gpu(const rw_ui *ui) { return ui->gpu_wanted; }
+bool rw_ui_uses_gpu(const rw_ui *ui) { return ui->gl_display != NULL; }
 
 void rw_ui_set_clipboard(rw_ui *ui, rw_clipboard clipboard) { ui->clipboard = clipboard; }
 
@@ -176,8 +191,6 @@ const char *rw_paste(rw_ui *ui) {
   }
   return ui->clip_text ? ui->clip_text : "";
 }
-
-void rw_quit(rw_ui *ui) { ui->quit = true; }
 
 uint64_t rw_time_ms(const rw_ui *ui) { return ui->now; }
 
@@ -225,6 +238,12 @@ static void begin_pass(rw_ui *ui) {
   ui->last_hovered = false;
   ui->cmds.count = ui->data.count = ui->hits.count = ui->regions.count = 0;
   ui->tab_stops.count = ui->ids.count = ui->clips.count = ui->tracks.count = ui->seen.count = 0;
+  ui->groups.count = ui->options.count = 0;
+  ui->group = -1;
+  ui->form = 0u;
+  ui->next_error = NULL;
+  ui->font = ui->fonts.count > 0 ? ui->fonts.at[0] : ui->font;
+  ui->fonts.count = 0;
   ui->opacities.count = ui->sources.count = ui->targets.count = 0;
   rwi_root_begin(ui);
 }
@@ -283,6 +302,7 @@ static bool run(rw_ui *ui, rw_view_fn view, void *user) {
   ui->focus_wanted = 0u; /* there is no such widget */
   ui->built = ui->ran = true;
   rwi_drop_stale_states(ui);
+  rwi_windows_sweep(ui);
   return key_taken;
 }
 
@@ -297,13 +317,17 @@ bool rw_ui_update(rw_ui *ui, uint64_t now_ms, rw_view_fn view, void *user) {
     run(ui, view, user);
   for (int i = 0; i < ui->events.count; ++i) {
     rwi_event e = ui->events.at[i];
-    bool used, matters = rwi_interpret(ui, &e);
+    bool used, matters = !rwi_is_blocked(ui, &e) && rwi_interpret(ui, &e);
     free(e.long_text);
     if (!matters) {
       memset(&ui->in, 0, sizeof(ui->in));
       continue;
     }
+    ui->close_asked = false;
+    ++ui->handled;
     used = run(ui, view, user);
+    if (e.type == RWI_EV_CLOSE && !ui->close_asked)
+      ui->quit = true;
     if (e.type == RWI_EV_KEY) {
       ui->drop_text = used && e.key < 128 && !(e.mods & (RW_MOD_CTRL | RW_MOD_ALT)) &&
                       !(ui->focus_flags & RW_ALL_KEYS);

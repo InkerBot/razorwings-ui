@@ -80,7 +80,6 @@ typedef struct buffer {
 typedef struct output {
   uint32_t name, id;
   int scale;
-  bool shows_us;
 } output;
 
 #define CURSORS (RW_CURSOR_FORBIDDEN + 3) /* and two for the corners of the frame */
@@ -95,21 +94,12 @@ typedef struct offer { /* data of another program */
 typedef enum place { NOWHERE, CONTENT, BAR, EDGES } place;
 typedef enum button { NO_BUTTON, CLOSE, MAXIMIZE, MINIMIZE } button;
 
-typedef struct wayland {
+typedef struct wayland wayland;
+
+/* Sizes without a remark are in surface units, which are as large everywhere. */
+typedef struct window {
   rwi_shell shell;
-  xkb_api xkb;
-  rwi_wl wl;
-  bool running;
-  int wake; /* see rwi_wake_open */
-
-  /* Globals */
-  uint32_t registry, compositor, subcompositor, shm, wm_base, seat, data_manager;
-  uint32_t decoration_manager, viewporter, scale_manager, cursor_manager, text_manager;
-  uint32_t seat_version;
-  output outputs[OUTPUTS];
-  uint32_t sync; /* callback of the current round trip */
-
-  /* Window. Sizes without a remark are in surface units, which are as large everywhere. */
+  wayland *x;
   uint32_t surface, xdg_surface, toplevel, decoration, viewport, fractional_scale;
   int width, height;                            /* of the content */
   int floating_w, floating_h;                   /* before the window was maximized */
@@ -118,6 +108,7 @@ typedef struct wayland {
   int shown_w, shown_h, shown_scale, shown_bar; /* state of the surface */
   int scale;                                    /* pixels per unit, times 120 */
   bool scale_known;
+  bool on_output[OUTPUTS]; /* it can be seen there */
   bool maximized, fullscreen, tiled, activated;
   bool can_maximize, can_minimize, can_menu;
   uint32_t configured; /* serial that has to be acknowledged, 0 = none */
@@ -129,13 +120,6 @@ typedef struct wayland {
   uint32_t frame; /* callback: the compositor wants a new picture; 0 = it does already */
   uint64_t updated_at;
 
-  /* The GPU */
-  uint32_t dmabuf, dmabuf_name, dmabuf_version; /* bound only when it is needed */
-  uint64_t gpu_device;                          /* that the compositor uses */
-  uint64_t modifiers[MODIFIERS];                /* ways to arrange pixels that it knows */
-  int modifier_count;
-  bool dmabuf_works;
-
   /* Frame */
   bool framed; /* we draw it */
   uint32_t bar, bar_subsurface, bar_viewport;
@@ -146,9 +130,36 @@ typedef struct wayland {
   uint32_t edges[4], edge_subsurfaces[4], edge_viewports[4];
   buffer edge_buffer;
 
+  buffer icon_buffer;
+  rwi_dialog *dialog;
+  uint32_t exported; /* while there is one: what gives the window a name for it */
+} window;
+
+struct wayland {
+  xkb_api xkb;
+  rwi_wl wl;
+  int wake;     /* see rwi_wake_open */
+  window *main; /* the first of the list that begins with its shell */
+
+  /* Globals */
+  uint32_t registry, compositor, subcompositor, shm, wm_base, seat, data_manager;
+  uint32_t decoration_manager, viewporter, scale_manager, cursor_manager, text_manager;
+  uint32_t icon_manager, exporter;
+  uint32_t seat_version;
+  output outputs[OUTPUTS];
+  uint32_t sync; /* callback of the current round trip */
+
+  /* The GPU */
+  uint32_t dmabuf, dmabuf_name, dmabuf_version; /* bound only when it is needed */
+  uint64_t gpu_device;                          /* that the compositor uses */
+  uint64_t modifiers[MODIFIERS];                /* ways to arrange pixels that it knows */
+  int modifier_count;
+  bool dmabuf_works;
+
   /* Pointer */
   uint32_t pointer, shape_device, cursor_surface;
   uint32_t enter_serial, press_serial; /* press: also of keys */
+  window *pointed;                     /* NULL if it is on none of our windows */
   place over;
   uint32_t over_surface;
   int pointer_x, pointer_y; /* CONTENT: pixels; otherwise units from the corner of the frame */
@@ -160,9 +171,11 @@ typedef struct wayland {
   /* Touch: one finger */
   uint32_t touch;
   int finger; /* -1 = none on the content */
+  window *touched;
 
   /* Keyboard */
   uint32_t keyboard;
+  window *focused; /* NULL = not known, see rwi_focused */
   void *xkb_context, *keymap, *key_state, *compose;
   uint32_t repeat_key;
   int repeat_rate, repeat_delay;
@@ -173,14 +186,16 @@ typedef struct wayland {
   char *owned; /* text offered to other programs, NULL if we do not own the selection */
   offer incoming, selection, drag;
 
-  /* What another program drags over the window: the offer `drag` */
+  /* What another program drags over a window: the offer `drag` */
   uint32_t drag_serial, drag_action;
-  bool drag_inside, drag_accepted; /* accepted: what the other program knows */
+  window *drag_over;  /* NULL if it is on none of our windows, or on a frame */
+  bool drag_accepted; /* what the other program knows */
   int drag_x, drag_y;
 
   /* Input method */
   uint32_t text_input;
   bool text_entered;
+  window *text_window;   /* like `focused` */
   uint32_t text_session; /* that has been enabled, 0 = none */
   char *preedit, *commit;
   int preedit_cursor, delete_before, delete_after;
@@ -188,20 +203,29 @@ typedef struct wayland {
   char *surrounding;
   int surrounding_caret, surrounding_anchor;
   bool text_changed_by_method;
-} wayland;
 
-static inline int bar_height(const wayland *x) { return x->framed && !x->fullscreen ? BAR_H : 0; }
+  char *exported; /* name of a window for the desktop portal */
+};
 
-static inline int to_pixels(const wayland *x, int units) { return (units * x->scale + 60) / 120; }
+static inline window *next_window(const window *v) { return (window *)(void *)v->shell.next; }
 
-static inline int fixed_to_pixels(const wayland *x, int fixed) {
-  return (int)((int64_t)fixed * x->scale / (120 * 256));
+/* The window that a surface is the content or a part of the frame of, or NULL. */
+window *rwi_window_of(const wayland *x, uint32_t surface);
+/* The window that gets the keys. */
+static inline window *rwi_focused(const wayland *x) { return x->focused ? x->focused : x->main; }
+
+static inline int bar_height(const window *v) { return v->framed && !v->fullscreen ? BAR_H : 0; }
+
+static inline int to_pixels(const window *v, int units) { return (units * v->scale + 60) / 120; }
+
+static inline int fixed_to_pixels(const window *v, int fixed) {
+  return (int)((int64_t)fixed * v->scale / (120 * 256));
 }
 
 /* Pixels per logical pixel, before rounding to a whole number. */
-static inline float ui_scale(const wayland *x) {
+static inline float ui_scale(const window *v) {
   float env = rwi_scale_from_env();
-  return env > 0.0f ? env : (float)x->scale / 120.0f;
+  return env > 0.0f ? env : (float)v->scale / 120.0f;
 }
 
 /* ---- app.c ---- */
@@ -229,27 +253,29 @@ void rwi_viewport_set_size(wayland *x, uint32_t viewport, int width, int height)
 
 /* ---- gpu.c ---- */
 
-/* Lets the GPU draw the window if there is a reason to. True if this has just been decided: that
- * takes a while, and other events have arrived. */
-bool rwi_dmabuf_start(wayland *x);
-/* Paints one of x->buffers. After false the window has to be painted without the GPU. */
-bool rwi_dmabuf_paint(wayland *x, buffer *b, int width, int height);
+/* Lets the GPU paint the window if it can. True if this has just been decided: that takes a while,
+ * and other events have arrived. */
+bool rwi_dmabuf_start(window *v);
+/* Paints one of the buffers of the window, and tells what has changed. After false the window has
+ * to be painted without the GPU. */
+bool rwi_dmabuf_paint(window *v, buffer *b, int width, int height, const rw_rect **dirty,
+                      int *count);
 void rwi_dmabuf_event(wayland *x);
 
 /* ---- frame.c ---- */
 
-void rwi_frame_create(wayland *x);
+void rwi_frame_create(window *v);
 /* Both appear together with the next commit of the window. */
-void rwi_frame_show_bar(wayland *x);
-void rwi_frame_show_edges(wayland *x);
-button rwi_frame_button_at(const wayland *x, int px, int py);
+void rwi_frame_show_bar(window *v);
+void rwi_frame_show_edges(window *v);
+button rwi_frame_button_at(const window *v, int px, int py);
 /* The left button went down on the title bar, or a finger, and up. */
-void rwi_frame_press(wayland *x, uint32_t serial);
-void rwi_frame_release(wayland *x);
+void rwi_frame_press(window *v, uint32_t serial);
+void rwi_frame_release(window *v);
 /* Which edges a point on the frame is at, as XDG_TOPLEVEL_RESIZE wants it. */
-uint32_t rwi_frame_edges_at(const wayland *x, int px, int py);
+uint32_t rwi_frame_edges_at(const window *v, int px, int py);
 /* Where a point on an edge is, seen from the corner of the frame. */
-void rwi_frame_locate(const wayland *x, uint32_t surface, int *px, int *py);
+void rwi_frame_locate(const window *v, uint32_t surface, int *px, int *py);
 void rwi_cursor_update(wayland *x);
 
 /* ---- input.c ---- */

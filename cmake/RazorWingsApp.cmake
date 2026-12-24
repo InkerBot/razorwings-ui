@@ -2,7 +2,8 @@
 #
 # Adds an application in the form each platform expects: an executable without console window on
 # Windows, a bundle on macOS and iOS, a shared library plus AndroidManifest.xml on Android, and a
-# plain executable elsewhere. The sources define the app with RW_MAIN (see app.h).
+# plain executable elsewhere. The sources define the app with RW_MAIN (see app.h), or in C++ with
+# RW_APP (see app.hpp). C++ sources are compiled as C++20 unless CMAKE_CXX_STANDARD says otherwise.
 
 if(POLICY CMP0116)
   cmake_policy(SET CMP0116 NEW) # Ninja: paths in DEPFILE
@@ -60,17 +61,23 @@ function(rw_add_app target)
   elseif(NOT MSVC)
     target_link_options(${target} PRIVATE -Wl,--gc-sections)
   endif()
+  if(NOT CMAKE_CXX_STANDARD)
+    set_target_properties(${target} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+  endif()
   target_link_libraries(${target} PRIVATE RazorWings::UI)
 endfunction()
 
 # rw_embed_font(<target> NAME <font> [FONT <file>...] [CHARSET <set>...]
 #               [TEXT <file>...] [ALLOW_MISSING])
 #
-# Defines the C object `const rw_font <font>` for the target; declare it with RW_FONT(<font>, "");
-# It extends the built-in font by every other character that appears in a string
-# literal of the target's sources, or of a header they include with quotes.
+# Defines the C object `const rw_font_data <font>` for the target; declare it with
+# RW_FONT(<font>, ""); and use it with .font = {.data = &<font>}. It has every character that appears
+# in a string literal of the target's sources, or of a header they include with quotes.
 #
-#   FONT     .hex or .bdf files, optionally gzipped; default: the bundled GNU Unifont
+#   FONT     earlier ones take precedence; default: the bundled GNU Unifont
+#            Vector fonts: .ttf, .otf and .ttc, where "file.ttc#2" is the third font of a collection.
+#            Bold and italic versions of the same family can follow the regular one.
+#            Bitmap fonts: .hex and .bdf, optionally gzipped. They extend the built-in font.
 #   CHARSET  additionally all of a character set, for text that users type or that is loaded:
 #            latin1; gb2312-1 (the 3755 most common Chinese characters), gb2312 (6763) or gbk (20902,
 #            also traditional ones); big5 (13061 traditional ones); or `all`, which means every
@@ -78,7 +85,8 @@ endfunction()
 #   TEXT     files whose whole content counts, such as translations
 #
 # A character that none of the fonts has is a build error, unless ALLOW_MISSING is given. Needs
-# Python 3 at build time. Call it after all sources have been added to the target.
+# Python 3 at build time, and its package fonttools to leave out what is not needed of vector fonts;
+# without it they are embedded as a whole. Call it after all sources have been added to the target.
 function(rw_embed_font target)
   cmake_parse_arguments(F "ALLOW_MISSING" "NAME" "FONT;CHARSET;TEXT" ${ARGN})
   if(NOT F_NAME)
@@ -97,6 +105,7 @@ function(rw_embed_font target)
   foreach(file IN LISTS F_FONT)
     get_filename_component(file "${file}" ABSOLUTE)
     list(APPEND args --font "${file}")
+    string(REGEX REPLACE "#[0-9]+$" "" file "${file}") # the number of a font in a collection
     list(APPEND inputs "${file}")
   endforeach()
   foreach(file IN LISTS F_TEXT)

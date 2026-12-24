@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #ifdef __ANDROID__
 #define LIBRARY "libEGL.so"
@@ -24,6 +25,9 @@ enum {
   EGL_HEIGHT = 0x3056,
   EGL_WIDTH = 0x3057,
   EGL_CONTEXT_CLIENT_VERSION = 0x3098,
+  EGL_BUFFER_AGE = 0x313d,
+  EGL_CONTEXT_RESET_NOTIFICATION = 0x3138,
+  EGL_LOSE_CONTEXT_ON_RESET = 0x31bf,
   EGL_OPENGL_ES_API = 0x30a0,
   EGL_GL_TEXTURE_2D = 0x30b1,
   EGL_SYNC_FENCE = 0x30f9,
@@ -46,9 +50,11 @@ enum {
   F(unsigned, GetConfigAttrib, (void *, void *, int32_t, int32_t *))                               \
   F(void *, CreatePbufferSurface, (void *, void *, const int32_t *))                               \
   F(unsigned, QuerySurface, (void *, void *, int32_t, int32_t *))                                  \
-  F(void *, CreateWindowSurface, (void *, void *, unsigned long, const int32_t *))                 \
+  F(void *, CreateWindowSurface, (void *, void *, uintptr_t, const int32_t *))                     \
   F(void *, CreateContext, (void *, void *, void *, const int32_t *))                              \
   F(unsigned, MakeCurrent, (void *, void *, void *, void *))                                       \
+  F(void *, GetCurrentContext, (void))                                                             \
+  F(unsigned, SwapInterval, (void *, int32_t))                                                     \
   F(unsigned, SwapBuffers, (void *, void *))                                                       \
   F(unsigned, DestroyContext, (void *, void *))                                                    \
   F(unsigned, DestroySurface, (void *, void *))
@@ -63,6 +69,7 @@ enum {
   F(void *, CreateSyncKHR, (void *, unsigned, const int32_t *))                                    \
   F(unsigned, DestroySyncKHR, (void *, void *))                                                    \
   F(int32_t, WaitSyncKHR, (void *, void *, int32_t))                                               \
+  F(unsigned, SwapBuffersWithDamageKHR, (void *, void *, const int32_t *, int32_t))                \
   F(unsigned, ExportDMABUFImageQueryMESA, (void *, void *, int *, int *, uint64_t *))              \
   F(unsigned, ExportDMABUFImageMESA, (void *, void *, int *, int32_t *, int32_t *))
 
@@ -132,9 +139,14 @@ void *rwi_gl_display_of(uint64_t device) {
   return NULL;
 }
 
+/* If the GPU is reset, we want to know: else the driver may end the program. */
 static void *create_context(const rwi_gl_context *c, void *config) {
-  static const int32_t version[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
-  return egl.CreateContext(c->display, config, NULL, version);
+  static const int32_t wanted[] = {EGL_CONTEXT_RESET_NOTIFICATION, EGL_LOSE_CONTEXT_ON_RESET,
+                                   EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+  void *context = has(c, "EGL_EXT_create_context_robustness")
+                      ? egl.CreateContext(c->display, config, NULL, wanted)
+                      : NULL;
+  return context ? context : egl.CreateContext(c->display, config, NULL, wanted + 2);
 }
 
 bool rwi_gl_open(rwi_gl_context *c, void *display) {
@@ -170,15 +182,21 @@ void rwi_gl_close(rwi_gl_context *c) {
 }
 
 bool rwi_gl_enter(const rwi_gl_context *c) {
-  return egl.MakeCurrent(c->display, c->surface, c->surface, c->context) != 0u;
+  return egl.GetCurrentContext() == c->context ||
+         egl.MakeCurrent(c->display, c->surface, c->surface, c->context) != 0u;
 }
 
 void *rwi_gl_function(const char *name) { return egl.GetProcAddress(name); }
 
 /* ---- Windows ---- */
 
-bool rwi_gl_open_window(rwi_gl_context *c, void *x11_display, unsigned long window,
-                        unsigned long visual) {
+/* All windows of a program are on the same display, which goes away with the last one. */
+static struct {
+  void *display;
+  int windows;
+} used;
+
+bool rwi_gl_open_window(rwi_gl_context *c, void *x11_display, uintptr_t window, uintptr_t visual) {
   static const int32_t wanted[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE,
                                    EGL_OPENGL_ES3_BIT, EGL_NONE};
   void *configs[256];
@@ -195,13 +213,15 @@ bool rwi_gl_open_window(rwi_gl_context *c, void *x11_display, unsigned long wind
     c->display = NULL;
     return false;
   }
+  used.windows = used.display == c->display ? used.windows + 1 : 1;
+  used.display = c->display;
   if (!egl.BindAPI(EGL_OPENGL_ES_API) ||
       !egl.ChooseConfig(c->display, wanted, configs, 256, &count))
     count = 0;
   for (int i = 0; i < count && !c->context; ++i) { /* the simplest ones come first */
     int32_t id = 0;
     if (egl.GetConfigAttrib(c->display, configs[i], EGL_NATIVE_VISUAL_ID, &id) &&
-        (unsigned long)id == visual) {
+        (uintptr_t)id == visual) {
       c->surface = egl.CreateWindowSurface(c->display, configs[i], window, NULL);
       c->context = create_context(c, configs[i]);
     }
@@ -215,8 +235,10 @@ bool rwi_gl_open_window(rwi_gl_context *c, void *x11_display, unsigned long wind
 void rwi_gl_close_window(rwi_gl_context *c) {
   void *display = c->display;
   rwi_gl_close(c);
-  if (display)
+  if (display && display == used.display && --used.windows == 0) {
     egl.Terminate(display);
+    used.display = NULL;
+  }
 }
 
 int rwi_gl_window_height(const rwi_gl_context *c) {
@@ -225,7 +247,31 @@ int rwi_gl_window_height(const rwi_gl_context *c) {
   return h;
 }
 
-bool rwi_gl_swap(const rwi_gl_context *c) { return egl.SwapBuffers(c->display, c->surface) != 0u; }
+unsigned rwi_gl_age(const rwi_gl_context *c) {
+  int32_t age = 0;
+  if (!has(c, "EGL_EXT_buffer_age") ||
+      !egl.QuerySurface(c->display, c->surface, EGL_BUFFER_AGE, &age) || age < 0)
+    return 0u;
+  return (unsigned)age;
+}
+
+static double seconds(void) {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return (double)now.tv_sec + (double)now.tv_nsec * 1e-9;
+}
+
+bool rwi_gl_swap(const rwi_gl_context *c, const int *changed, bool *slow) {
+  const double before = seconds();
+  const bool ok =
+      changed && has(c, "EGL_KHR_swap_buffers_with_damage") && egl.SwapBuffersWithDamageKHR
+          ? egl.SwapBuffersWithDamageKHR(c->display, c->surface, changed, 1) != 0u
+          : egl.SwapBuffers(c->display, c->surface) != 0u;
+  *slow = seconds() - before > 0.3;
+  if (*slow)
+    egl.SwapInterval(c->display, 0);
+  return ok;
+}
 
 /* ---- Pictures ---- */
 

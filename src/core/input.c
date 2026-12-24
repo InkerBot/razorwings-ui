@@ -211,13 +211,15 @@ bool rwi_set_hot(rw_ui *ui, rw_id id) {
   if (ui->hot == id)
     return false;
   rwi_hot_changes(ui, id);
+  rwi_option_hot(ui, id);
   ui->hot = id;
   ui->hot_since = ui->now;
   return true;
 }
 
 static rw_id id_under_pointer(const rw_ui *ui) {
-  const rwi_hit *h = ui->has_pointer ? hit_test(ui, ui->mx, ui->my) : NULL;
+  const bool there = ui->has_pointer && !ui->pointer_rests;
+  const rwi_hit *h = there ? hit_test(ui, ui->mx, ui->my) : NULL;
   return h ? h->id : 0u;
 }
 
@@ -351,6 +353,8 @@ static bool pointer_down(rw_ui *ui, uint8_t button, bool touch) {
 
   if (ui->active_flags & RW_FOCUSABLE)
     rwi_set_focus(ui, id, ui->active_flags, false);
+  else if (ui->active_flags & RW_OPTION)
+    rwi_option_pressed(ui, id);
   else if (ui->popup_count == 0) /* choosing from a popup leaves the focus on its owner */
     rwi_set_focus(ui, 0u, 0u, false);
   return true;
@@ -454,6 +458,8 @@ static void key_down(rw_ui *ui, const rwi_event *e) {
              (e->mods & ~(unsigned)RW_MOD_SHIFT) == (all ? RW_MOD_CTRL : 0u)) {
     move_focus(ui, (e->mods & RW_MOD_SHIFT) ? -1 : 1);
     ui->in.key_taken = true;
+  } else if (rwi_options_key(ui, e->key, e->mods)) {
+    ui->in.key_taken = true;
   } else if ((e->key == RW_KEY_ENTER || e->key == RW_KEY_SPACE) && e->mods == 0u && ui->focus &&
              !all && !(ui->focus_flags & RW_TEXT_INPUT)) {
     ui->in.clicked = ui->focus;
@@ -468,7 +474,7 @@ bool rwi_key_fallback(rw_ui *ui, int key, unsigned mods) {
   int *s, page;
 
   if (key == RW_KEY_BACK) {
-    ui->quit = true;
+    rw_ui_request_close(ui);
     return false;
   }
   if (mods & RW_MOD_CTRL) {
@@ -549,6 +555,8 @@ static bool key_state(rw_ui *ui, const rwi_event *e) {
 
 bool rwi_interpret(rw_ui *ui, rwi_event *e) {
   if (e->type <= RWI_EV_CONTEXT) {
+    if (e->type != RWI_EV_MOVE || e->x != ui->mx || e->y != ui->my)
+      ui->pointer_rests = false;
     ui->mx = e->x;
     ui->my = e->y;
     ui->has_pointer = true;
@@ -605,6 +613,11 @@ bool rwi_interpret(rw_ui *ui, rwi_event *e) {
     ui->in.erase_before = e->x;
     ui->in.erase_after = e->y;
     return ui->focus != 0u;
+  case RWI_EV_CLOSE:
+    ui->in.close = true;
+    return true;
+  case RWI_EV_FILES:
+    return rwi_files_chosen(ui, e);
   case RWI_EV_SELECT:
     ui->in.select = true;
     ui->in.select_anchor = e->x;

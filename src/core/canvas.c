@@ -1,5 +1,5 @@
 /* Software rasterizer. Integer arithmetic only. */
-#include <razorwings/canvas.h>
+#include "internal.h"
 
 #include <string.h>
 
@@ -175,25 +175,43 @@ void rw_canvas_rrect(rw_canvas *cv, rw_rect r, int radius, rw_color fill, rw_col
 
 static int iabs(int v) { return v < 0 ? -v : v; }
 
-void rw_canvas_line(rw_canvas *cv, int x0, int y0, int x1, int y1, int thickness, rw_color color) {
-  bool steep = iabs(y1 - y0) > iabs(x1 - x0);
-  int from = steep ? y0 : x0, to = steep ? y1 : x1;  /* along the longer axis */
-  int side = steep ? x0 : y0, end = steep ? x1 : y1; /* across it */
-  int n = iabs(to - from), d = iabs(end - side), t = imax(thickness, 1);
-  int along = to < from ? -1 : 1, across = end < side ? -1 : 1;
-  /* As many straight pieces as there are steps across. */
-  for (int i = 0, first = 0, at = 0; i <= n; ++i) {
-    int next = i < n ? (int)(((int64_t)2 * d * (i + 1) + n) / (2 * (int64_t)n)) : -1;
-    if (next == at)
-      continue;
-    {
-      int a = imin(from + first * along, from + i * along), len = i - first + 1;
-      int c = side + at * across - t / 2;
-      rw_canvas_rect(cv, steep ? (rw_rect){c, a, t, len} : (rw_rect){a, c, len, t}, color);
+rwi_line_walk rwi_line_begin(int x0, int y0, int x1, int y1, int thickness) {
+  rwi_line_walk w = {0};
+  w.steep = iabs(y1 - y0) > iabs(x1 - x0);
+  w.from = w.steep ? y0 : x0; /* along the longer axis */
+  w.side = w.steep ? x0 : y0; /* across it */
+  w.along = (w.steep ? y1 - y0 : x1 - x0) < 0 ? -1 : 1;
+  w.across = (w.steep ? x1 - x0 : y1 - y0) < 0 ? -1 : 1;
+  w.n = w.steep ? iabs(y1 - y0) : iabs(x1 - x0);
+  w.d = w.steep ? iabs(x1 - x0) : iabs(y1 - y0);
+  w.thickness = imax(thickness, 1);
+  return w;
+}
+
+bool rwi_line_next(rwi_line_walk *w, rw_rect *piece) {
+  for (; w->i <= w->n; ++w->i) {
+    const int i = w->i;
+    const int next =
+        i < w->n ? (int)(((int64_t)2 * w->d * (i + 1) + w->n) / (2 * (int64_t)w->n)) : -1;
+    if (next != w->at) {
+      const int a = imin(w->from + w->first * w->along, w->from + i * w->along);
+      const int len = i - w->first + 1, t = w->thickness;
+      const int c = w->side + w->at * w->across - t / 2;
+      *piece = w->steep ? (rw_rect){c, a, t, len} : (rw_rect){a, c, len, t};
+      w->first = i + 1;
+      w->at = next;
+      ++w->i;
+      return true;
     }
-    first = i + 1;
-    at = next;
   }
+  return false;
+}
+
+void rw_canvas_line(rw_canvas *cv, int x0, int y0, int x1, int y1, int thickness, rw_color color) {
+  rwi_line_walk w = rwi_line_begin(x0, y0, x1, y1, thickness);
+  rw_rect piece;
+  while (rwi_line_next(&w, &piece))
+    rw_canvas_rect(cv, piece, color);
 }
 
 /* ---- Bitmaps ---- */
@@ -278,43 +296,183 @@ static void embolden(bitmap *b, uint8_t *bytes) {
   *b = (bitmap){bytes, b->w + 1, b->h, stride};
 }
 
-static void text_run(rw_canvas *cv, int px, int py, const char *text, size_t len, int s,
-                     bool shadow, rw_color color) {
-  const char *p = text, *end = text + len;
-  while (p < end && px < cv->clip_x1) {
-    uint32_t cp = rw_utf8_next(&p, end);
-    rw_glyph g = rw_font_find(cv->font, cp);
-    int offset = shadow ? g.pixel * s : 0; /* one font pixel */
-    if (g.bits) {
-      bitmap b = {g.bits, g.w, g.h, (g.w + 7) / 8};
-      uint8_t bytes[BOLD_BYTES];
-      if (cv->font && cv->font->bold)
-        embolden(&b, bytes);
-      draw_bitmap(cv, px + g.x * s + offset, py + g.y * s + offset, &b, g.pixel * s, false, color);
-    } else { /* missing: hollow box */
-      rw_canvas box = *cv;
-      box.scale = 1;
-      rw_canvas_rrect(&box,
-                      (rw_rect){px + s + offset, py + 4 * s + offset, g.advance * s - 2 * s, 9 * s},
-                      0, 0u, color);
-    }
-    px += g.advance * s;
+/* ---- Text ---- */
+
+/* How far row `i` of a slanted glyph is to the right: the higher, the further. */
+static int slant(const rwi_bitmap_glyph *g, int i) { return (1 - g->y - i) / 4; }
+
+bool rwi_pixel_glyph(const rw_font *f, const rwi_bitmap_glyph *g, uint8_t *bytes, int room, int *w,
+                     int *left) {
+  bitmap b = {g->bits, g->w, g->h, (g->w + 7) / 8};
+  uint8_t bold[BOLD_BYTES];
+  int right;
+  if (f->weight >= 600)
+    embolden(&b, bold);
+  *left = f->italic ? slant(g, b.h - 1) : 0;
+  right = b.w + (f->italic ? slant(g, 0) : 0);
+  *w = right - *left;
+  if (*w * b.h > room)
+    return false;
+  memset(bytes, 0, (size_t)(*w * b.h));
+  for (int y = 0; y < b.h; ++y) {
+    uint8_t *row = bytes + y * *w + (f->italic ? slant(g, y) : 0) - *left;
+    for (int x = 0; x < b.w; ++x)
+      row[x] = bit(&b, x, y) ? 255u : 0u;
+  }
+  return true;
+}
+
+static void draw_pixels(const rwi_pen *p, int x, int y, int source, const rwi_bitmap_glyph *g,
+                        int zoom) {
+  bitmap b = {g->bits, g->w, g->h, (g->w + 7) / 8};
+  uint8_t bytes[BOLD_BYTES];
+  (void)source;
+  if (p->font->weight >= 600)
+    embolden(&b, bytes);
+  if (!p->font->italic) {
+    draw_bitmap(p->cv, x, y, &b, zoom, false, p->color);
+    return;
+  }
+  for (int i = 0; i < b.h; ++i) {
+    bitmap row = {b.bytes + i * b.stride, b.w, 1, b.stride};
+    draw_bitmap(p->cv, x + slant(g, i) * zoom, y + i * zoom, &row, zoom, false, p->color);
   }
 }
 
-void rw_canvas_text(rw_canvas *cv, int x, int y, const char *text, size_t len, int size,
-                    rw_color color) {
-  int s = cv->scale * (size > 0 ? size : 1);
-  int px = x * cv->scale, py = y * cv->scale;
-  const rw_font *font = cv->font ? cv->font : &rw_font_block;
-  rw_color shadow = font->shadow ? shadow_of(color) : 0u;
+static void draw_coverage(const rwi_pen *p, int x, int y, const rwi_coverage *c) {
+  const uint32_t native = to_native(p->cv, p->color), alpha = alpha_of(p->color);
+  const int x0 = imax(x, p->cv->clip_x0), x1 = imin(x + c->w, p->cv->clip_x1);
+  const int y0 = imax(y, p->cv->clip_y0), y1 = imin(y + c->h, p->cv->clip_y1);
+  for (int py = y0; py < y1; ++py) {
+    const uint8_t *from = c->pixels + (size_t)(py - y) * (size_t)c->w;
+    uint32_t *row = row_at(p->cv, py);
+    for (int px = x0; px < x1; ++px) {
+      uint32_t a = from[px - x];
+      if (a == 0u)
+        continue;
+      a += (a * (255u - a) * p->boost) >> 16;
+      a = ((a + (a >> 7)) * alpha) >> 8;
+      blend(&row[px], native, a);
+    }
+  }
+}
 
-  if (py - 8 * s >= cv->clip_y1 || /* accents reach above the line */
-      py + (RW_LINE_H + 2) * s <= cv->clip_y0)
+static void draw_box(const rwi_pen *p, rw_rect r) {
+  rw_canvas box = rw_canvas_physical(p->cv);
+  rw_canvas_rrect(&box, r, 0, 0u, p->color);
+}
+
+static const rwi_pen_functions on_canvas = {draw_pixels, draw_coverage, draw_box};
+
+/* A hollow box in place of a character that no font has. */
+static void draw_missing(const rwi_pen *p, int x, const rwi_glyph *g) {
+  const int s = p->cv->scale;
+  const bool pixel = p->font->family->pixel;
+  const int zoom = pixel ? p->font->zoom * s : s;
+  const int h = pixel ? 9 * zoom : (int)(p->font->em * (float)s * 0.7f);
+  const int w = ((g->advance * s) >> 6) - 2 * zoom;
+  const int offset = p->shadow ? zoom : 0;
+  p->to->box(p, (rw_rect){x + zoom + offset, p->baseline - h - (pixel ? zoom : 0) + offset, w, h});
+}
+
+/* `x` is in 1/64 physical pixels. */
+static void draw_one(const rwi_pen *p, int x, const rwi_glyph *g) {
+  const int s = p->cv->scale;
+  const rwi_face *face;
+  if (g->face == RWI_NO_FACE) {
+    draw_missing(p, rwi_round(x), g);
     return;
-  if (shadow) /* all of it first, so that it never covers a neighbouring letter */
-    text_run(cv, px, py, text, len, s, true, shadow);
-  text_run(cv, px, py, text, len, s, false, color);
+  }
+  if (g->glyph == RWI_NO_GLYPH)
+    return;
+  face = p->font->family->sources[g->face].face;
+  if (face->kind == RWI_FACE_BITMAP) {
+    const rwi_bitmap_glyph b = rwi_bitmap_glyph_at(face, g->glyph);
+    const int zoom = face->pixel * p->font->zoom * s, offset = p->shadow ? zoom : 0;
+    if (b.w > 0)
+      p->to->pixels(p, rwi_round(x) + offset, p->baseline + b.y * zoom + offset, g->face, &b, zoom);
+  } else {
+    const int offset = p->shadow ? p->font->zoom * s : 0;
+    /* Quarters of a pixel are enough, and large letters need none. */
+    const bool large = p->font->em * (float)s >= 40.0f;
+    const int quarters = large ? rwi_round(x) * 4 : (x + RWI_ONE / 8) >> 4;
+    const rwi_coverage *c = rwi_glyph_pixels(p->font, g, s, quarters & 3);
+    if (c->pixels)
+      p->to->coverage(p, (quarters >> 2) + c->x + offset,
+                      p->baseline - rwi_round(g->y * s) + c->y + offset, c);
+  }
+}
+
+static void draw_unit(const rwi_pen *p, int x, const rwi_text *t, const rwi_unit *u, int from,
+                      int to) {
+  const char *text = t->text + u->start;
+  const int s = p->cv->scale, len = u->end - u->start;
+  from -= u->start;
+  to -= u->start;
+  if (u->spaces || from >= len || to <= 0)
+    return;
+  if (u->plain) {
+    const rwi_face *face = p->font->family->sources[0].face;
+    const int zoom = face->pixel * p->font->zoom * s, offset = p->shadow ? zoom : 0;
+    for (int i = 0; i < len && i < to; ++i) {
+      if (i >= from) {
+        /* Those of ASCII are the first ones, without gaps. */
+        const rwi_bitmap_glyph b = rwi_bitmap_glyph_at(face, (uint32_t)(text[i] - ' ') + 1u);
+        p->to->pixels(p, rwi_round(x) + offset, p->baseline + b.y * zoom + offset, 0, &b, zoom);
+      }
+      x += p->font->ascii[text[i] - ' '] * s;
+    }
+  } else {
+    const rwi_word *word = rwi_word_of(p->font, text, len, u->rtl);
+    for (int i = 0; i < word->count; ++i) {
+      const rwi_glyph *g = &word->glyphs[i];
+      if (g->cluster >= from && g->cluster < to)
+        draw_one(p, x + g->x * s, g);
+    }
+  }
+}
+
+void rwi_put_text(const rwi_pen_functions *functions, void *ctx, rw_canvas *cv, const rw_font *font,
+                  int x, int y, const char *text, size_t len, rwi_direction direction, int from,
+                  int to, rw_color color) {
+  rw_font *f = rwi_font(font);
+  const int s = cv->scale, beyond = f->text_h / 2;
+  const rw_color shadow = f->family->pixel ? shadow_of(color) : 0u;
+  const rwi_text t = {text, (int)len, f, NULL, 0};
+  const uint32_t light = ((color >> 16) & 255u) * 2u + ((color >> 8) & 255u) * 5u + (color & 255u);
+  rwi_line line;
+  rwi_pen p = {.to = functions, .ctx = ctx, .cv = cv, .font = f, .baseline = (y + f->baseline) * s};
+
+  if ((y - beyond) * s >= cv->clip_y1 || (y + f->line_h + beyond) * s <= cv->clip_y0)
+    return;
+  line = direction == RWI_ALL_LTR || direction == RWI_ALL_RTL
+             ? rwi_run_of(&t, 0, t.len, direction == RWI_ALL_RTL)
+             : rwi_line_of(&t, 0, t.len, direction == RWI_RTL_PARAGRAPH);
+  /* All of the shadow first, so that it never covers a neighbouring letter. */
+  for (int pass = shadow ? 0 : 1; pass < 2; ++pass) {
+    p.shadow = pass == 0;
+    p.color = pass == 0 ? shadow : color;
+    p.boost = pass == 0 ? 0u : 40u + light * 140u / 2040u;
+    for (int i = 0; i < line.count; ++i) {
+      const rwi_unit *u = &line.units[i];
+      const int left = (x + u->x) * s;
+      if (left >> 6 >= cv->clip_x1 + beyond * s)
+        break;
+      if ((left + u->w * s) >> 6 > cv->clip_x0 - beyond * s)
+        draw_unit(&p, left, &t, u, from, to);
+    }
+  }
+}
+
+void rwi_canvas_text(rw_canvas *cv, const rw_font *font, int x, int y, const char *text, size_t len,
+                     rwi_direction direction, int from, int to, rw_color color) {
+  rwi_put_text(&on_canvas, NULL, cv, font, x, y, text, len, direction, from, to, color);
+}
+
+void rw_canvas_text(rw_canvas *cv, int x, int y, const char *text, size_t len, rw_color color) {
+  rwi_canvas_text(cv, cv->font, x * RWI_ONE, y, text, len,
+                  rwi_bidi_base(text, len) == 1 ? RWI_RTL_PARAGRAPH : RWI_LTR_PARAGRAPH, 0,
+                  (int)len, color);
 }
 
 void rw_canvas_icon(rw_canvas *cv, int x, int y, const rw_icon *icon, rw_color color) {

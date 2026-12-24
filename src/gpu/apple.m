@@ -149,7 +149,9 @@ void rwi_gl_close(rwi_gl_context *c) {
   *c = (rwi_gl_context){NULL, NULL, NULL};
 }
 
-bool rwi_gl_enter(const rwi_gl_context *c) { return c->context && set_current(c->context); }
+bool rwi_gl_enter(const rwi_gl_context *c) {
+  return c->context && (current() == c->context || set_current(c->context));
+}
 
 /* ---- Images ---- */
 
@@ -196,10 +198,12 @@ bool rwi_gl_export(const rwi_gl_context *c, void *image, rwi_dmabuf *out) {
 /* ---- Not needed: the shells show IOSurfaces ---- */
 
 void *rwi_gl_display_of(uint64_t device) { return (void)device, NULL; }
-bool rwi_gl_open_window(rwi_gl_context *c, void *x11_display, unsigned long window,
-                        unsigned long visual) {
+bool rwi_gl_open_window(rwi_gl_context *c, void *x11_display, uintptr_t window, uintptr_t visual) {
   return (void)c, (void)x11_display, (void)window, (void)visual, false;
 }
 void rwi_gl_close_window(rwi_gl_context *c) { rwi_gl_close(c); }
 int rwi_gl_window_height(const rwi_gl_context *c) { return (void)c, 0; }
-bool rwi_gl_swap(const rwi_gl_context *c) { return (void)c, false; }
+unsigned rwi_gl_age(const rwi_gl_context *c) { return (void)c, 0u; }
+bool rwi_gl_swap(const rwi_gl_context *c, const int *changed, bool *slow) {
+  return (void)c, (void)changed, (void)slow, false;
+}

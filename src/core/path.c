@@ -1,4 +1,6 @@
 /* Paths: building them from lines and curves, and the outline of a stroke. fill.c fills them. */
+#include "internal.h"
+
 #include <razorwings/path.h>
 
 #include <stdlib.h>
@@ -353,22 +355,24 @@ static void outline_dashes(rw_path *out, const rw_point *at, int n, bool closed,
   rw_path_free(&dash);
 }
 
-void rw_canvas_stroke(rw_canvas *cv, const rw_path *p, rw_pen pen, rw_brush brush) {
-  rw_path out = {0};
-  if (!(pen.width > 0.0f))
-    return;
-  for (int i = 0; i < p->part_count; ++i) {
+void rwi_stroke_outline(const rw_path *p, rw_pen pen, rw_path *out) {
+  for (int i = 0; i < p->part_count && pen.width > 0.0f; ++i) {
     int n;
     bool closed;
     const rw_point *at = part_at(p, i, &n, &closed);
     if (n == 0)
       continue;
     if (pen.dash >= 0.25f && pen.gap >= 0.25f)
-      outline_dashes(&out, at, n, closed, &pen);
+      outline_dashes(out, at, n, closed, &pen);
     else
-      outline(&out, at, n, closed, &pen);
+      outline(out, at, n, closed, &pen);
   }
-  out.crisp = p->crisp;
+  out->crisp = p->crisp;
+}
+
+void rw_canvas_stroke(rw_canvas *cv, const rw_path *p, rw_pen pen, rw_brush brush) {
+  rw_path out = {0};
+  rwi_stroke_outline(p, pen, &out);
   rw_canvas_fill(cv, &out, brush);
   rw_path_free(&out);
 }

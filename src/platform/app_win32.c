@@ -6,6 +6,7 @@
 #define UNICODE 1
 #endif
 
+#include "../gpu/display.h"
 #include "shell.h"
 
 #include <windows.h>
@@ -14,7 +15,10 @@
 #include <imm.h>
 #include <ole2.h>
 #include <shellapi.h>
+#include <shobjidl.h>
 
+#include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -23,15 +27,28 @@
 #endif
 #define WAKE_TIMER 1u
 #define WM_WAKE WM_APP
+#define WM_REFRESH (WM_APP + 1) /* the view has to run */
 #define FRAME_MS 16 /* a shorter wait than this is for the next picture of an animation */
 
+typedef struct process {
+  HINSTANCE instance;
+  HRESULT(WINAPI *wait_for_picture)(void); /* NULL if there is no such thing */
+  bool ole, still;                         /* still: the user wants no animations */
+  struct win32 *main;
+} process;
+
 typedef struct win32 {
-  IDropTarget target; /* first: the system passes a pointer to it */
+  rwi_shell shell; /* first: see rwi_platform */
+  IDropTarget target;
+  process *p;
   const char *drag_type;
   bool animating;
-  HRESULT(WINAPI *wait_for_picture)(void); /* NULL if there is no such thing */
-  rwi_shell shell;
   HWND hwnd;
+  HWND picture; /* what the GPU shows is in a window of its own, which covers the content */
+  bool exposed; /* and has to be shown again */
+  HICON icons[2];
+  LONG framed; /* the style, and the place, before the window filled the screen */
+  WINDOWPLACEMENT place;
   volatile LONG woken; /* WM_WAKE is on its way */
   bool tracking;       /* WM_MOUSELEAVE requested */
   WCHAR surrogate;
@@ -39,6 +56,13 @@ typedef struct win32 {
   bool ime_off;          /* there is nothing to compose for */
   rw_rect caret;         /* where the input method shows its candidates */
 } win32;
+
+static win32 *of_shell(rwi_shell *s) { return (win32 *)(void *)s; }
+
+/* The window whose drop target this is. */
+static win32 *of_target(IDropTarget *t) {
+  return (win32 *)(void *)((char *)t - offsetof(win32, target));
+}
 
 /* ---- UTF-8 <-> UTF-16 ---- */
 
@@ -318,13 +342,70 @@ static void update_input_method(win32 *w) {
 
 /* ---- Frame ---- */
 
+static const WCHAR picture_class[] = L"RazorWingsPicture";
+
+/* Invisible for the mouse. */
+static LRESULT CALLBACK picture_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  win32 *w;
+  switch (msg) {
+  case WM_NCHITTEST:
+    return HTTRANSPARENT;
+  case WM_ERASEBKGND:
+    return 1;
+  case WM_PAINT: /* what was in it is lost */
+    ValidateRect(hwnd, NULL);
+    w = (win32 *)GetWindowLongPtrW(GetParent(hwnd), GWLP_USERDATA);
+    if (w) {
+      w->exposed = true;
+      PostMessageW(w->hwnd, WM_REFRESH, 0u, 0);
+    }
+    return 0;
+  default:
+    return DefWindowProcW(hwnd, msg, wp, lp);
+  }
+}
+
+/* A window in which OpenGL has drawn cannot be painted in the usual way any more. So it gets one
+ * that can be thrown away if the GPU fails. */
+static bool show_by_gpu(win32 *w, int width, int height) {
+  const UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_SHOWWINDOW;
+  const rw_rect *dirty;
+  int count;
+  rwi_native native = {0};
+  if (!w->shell.no_gpu && rwi_display_wanted(w->shell.ui)) {
+    if (!w->picture)
+      w->picture = CreateWindowExW(WS_EX_NOPARENTNOTIFY, picture_class, L"", WS_CHILD, 0, 0, width,
+                                   height, w->hwnd, NULL, w->p->instance, NULL);
+    native.window = (uintptr_t)w->picture;
+    if (w->picture && rwi_shell_use_gpu(&w->shell, &native)) {
+      SetWindowPos(w->picture, NULL, 0, 0, width, height, flags);
+      if (w->exposed)
+        rwi_display_expose(w->shell.display);
+      w->exposed = false;
+      if (rwi_shell_show(&w->shell, 0, &dirty, &count))
+        return true;
+    }
+  }
+  if (w->picture) {
+    rwi_shell_lose_gpu(&w->shell);
+    DestroyWindow(w->picture);
+    w->picture = NULL;
+    w->exposed = false;
+  }
+  return false;
+}
+
 static void update(win32 *w) {
   RECT rc;
+  bool changed;
   int delay;
+  if (rwi_shell_is_over(&w->shell))
+    return;
   GetClientRect(w->hwnd, &rc);
   if (rc.right > 0 && rc.bottom > 0)
     rw_ui_set_viewport(w->shell.ui, rc.right, rc.bottom, window_scale(w->hwnd));
-  if (rwi_shell_update(&w->shell, GetTickCount64())) {
+  changed = rwi_shell_update(&w->shell, GetTickCount64()) || w->exposed;
+  if (changed && rc.right > 0 && rc.bottom > 0 && !show_by_gpu(w, rc.right, rc.bottom)) {
     const rw_rect *dirty;
     int n = rwi_shell_repaint(&w->shell, rc.right, rc.bottom, RW_PIXEL_BGRX, &dirty);
     for (int i = 0; i < n; ++i) {
@@ -339,8 +420,6 @@ static void update(win32 *w) {
     SetTimer(w->hwnd, WAKE_TIMER, (UINT)delay, NULL);
   else
     KillTimer(w->hwnd, WAKE_TIMER);
-  if (rw_ui_should_quit(w->shell.ui))
-    DestroyWindow(w->hwnd);
 }
 
 /* Copies the buffer; update() has painted it. */
@@ -443,7 +522,7 @@ static ULONG STDMETHODCALLTYPE target_count(IDropTarget *t) {
 }
 
 static HRESULT STDMETHODCALLTYPE target_over(IDropTarget *t, DWORD keys, POINTL at, DWORD *effect) {
-  win32 *w = (win32 *)(void *)t;
+  win32 *w = of_target(t);
   POINT p = drag_point(w, at);
   (void)keys;
   if (w->drag_type) {
@@ -457,7 +536,7 @@ static HRESULT STDMETHODCALLTYPE target_over(IDropTarget *t, DWORD keys, POINTL 
 
 static HRESULT STDMETHODCALLTYPE target_enter(IDropTarget *t, IDataObject *data, DWORD keys,
                                               POINTL at, DWORD *effect) {
-  win32 *w = (win32 *)(void *)t;
+  win32 *w = of_target(t);
   FORMATETC files = drag_format(CF_HDROP), text = drag_format(CF_UNICODETEXT);
   w->drag_type = data->lpVtbl->QueryGetData(data, &files) == S_OK  ? RW_DRAG_FILES
                  : data->lpVtbl->QueryGetData(data, &text) == S_OK ? RW_DRAG_TEXT
@@ -466,7 +545,7 @@ static HRESULT STDMETHODCALLTYPE target_enter(IDropTarget *t, IDataObject *data,
 }
 
 static HRESULT STDMETHODCALLTYPE target_leave(IDropTarget *t) {
-  win32 *w = (win32 *)(void *)t;
+  win32 *w = of_target(t);
   rw_ui_drag_leave(w->shell.ui);
   update(w);
   return S_OK;
@@ -474,7 +553,7 @@ static HRESULT STDMETHODCALLTYPE target_leave(IDropTarget *t) {
 
 static HRESULT STDMETHODCALLTYPE target_drop(IDropTarget *t, IDataObject *data, DWORD keys,
                                              POINTL at, DWORD *effect) {
-  win32 *w = (win32 *)(void *)t;
+  win32 *w = of_target(t);
   bool files = w->drag_type && strcmp(w->drag_type, RW_DRAG_FILES) == 0;
   FORMATETC format = drag_format(files ? CF_HDROP : CF_UNICODETEXT);
   POINT p = drag_point(w, at);
@@ -592,7 +671,9 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     break;
   case WM_WAKE:
     InterlockedExchange(&w->woken, 0);
-    rw_ui_invalidate(ui);
+    rwi_shell_wake(&w->shell);
+    break;
+  case WM_REFRESH:
     break;
   case WM_IME_SETCONTEXT: /* no window for the composition */
     return DefWindowProcW(hwnd, msg, wp, lp & ~(LPARAM)ISC_SHOWUICOMPOSITIONWINDOW);
@@ -614,10 +695,9 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (wp >= 32u && !((current_mods() & RW_MOD_CTRL) && !(current_mods() & RW_MOD_ALT)))
       character(w, (WCHAR)wp);
     break;
-  case WM_DESTROY:
-    RevokeDragDrop(hwnd);
-    PostQuitMessage(0);
-    return 0;
+  case WM_CLOSE:
+    rw_ui_request_close(ui);
+    break;
   default:
     return DefWindowProcW(hwnd, msg, wp, lp);
   }
@@ -625,17 +705,317 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   return 0;
 }
 
+/* ---- What views want from their windows ---- */
+
+static void set_title(void *ctx, rwi_shell *s, const char *title) {
+  WCHAR *wide = to_wide(title, 0u, NULL);
+  (void)ctx;
+  if (wide)
+    SetWindowTextW(of_shell(s)->hwnd, wide);
+  free(wide);
+}
+
+static HICON make_icon(const rw_image *icon, int size) {
+  BITMAPV5HEADER header;
+  ICONINFO info;
+  void *pixels = NULL;
+  HICON made = NULL;
+  ZeroMemory(&header, sizeof(header));
+  header.bV5Size = sizeof(header);
+  header.bV5Width = size;
+  header.bV5Height = -size; /* top-down */
+  header.bV5Planes = 1;
+  header.bV5BitCount = 32;
+  header.bV5Compression = BI_BITFIELDS;
+  header.bV5RedMask = 0x00ff0000u;
+  header.bV5GreenMask = 0x0000ff00u;
+  header.bV5BlueMask = 0x000000ffu;
+  header.bV5AlphaMask = 0xff000000u;
+  ZeroMemory(&info, sizeof(info));
+  info.fIcon = TRUE;
+  info.hbmColor =
+      CreateDIBSection(NULL, (const BITMAPINFO *)&header, DIB_RGB_COLORS, &pixels, NULL, 0u);
+  info.hbmMask = CreateBitmap(size, size, 1u, 1u, NULL);
+  if (info.hbmColor && info.hbmMask && pixels) {
+    rwi_shell_scale_icon(icon, pixels, size);
+    made = CreateIconIndirect(&info);
+  }
+  if (info.hbmColor)
+    DeleteObject(info.hbmColor);
+  if (info.hbmMask)
+    DeleteObject(info.hbmMask);
+  return made;
+}
+
+static void set_icon(void *ctx, rwi_shell *s, const rw_image *icon) {
+  win32 *w = of_shell(s);
+  (void)ctx;
+  for (int i = 0; i < 2; ++i) { /* ICON_SMALL, ICON_BIG */
+    HICON old = w->icons[i];
+    int size = GetSystemMetrics(i == ICON_BIG ? SM_CXICON : SM_CXSMICON);
+    w->icons[i] = icon ? make_icon(icon, size) : NULL;
+    SendMessageW(w->hwnd, WM_SETICON, (WPARAM)i, (LPARAM)w->icons[i]);
+    if (old)
+      DestroyIcon(old);
+  }
+}
+
+static void set_fullscreen(void *ctx, rwi_shell *s, bool on) {
+  win32 *w = of_shell(s);
+  MONITORINFO screen;
+  (void)ctx;
+  ZeroMemory(&screen, sizeof(screen));
+  screen.cbSize = sizeof(screen);
+  if (on && !w->framed &&
+      GetMonitorInfoW(MonitorFromWindow(w->hwnd, MONITOR_DEFAULTTONEAREST), &screen)) {
+    const RECT r = screen.rcMonitor;
+    w->place.length = sizeof(w->place);
+    GetWindowPlacement(w->hwnd, &w->place);
+    w->framed = GetWindowLongW(w->hwnd, GWL_STYLE);
+    SetWindowLongW(w->hwnd, GWL_STYLE, w->framed & ~(LONG)WS_OVERLAPPEDWINDOW);
+    SetWindowPos(w->hwnd, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                 SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+  } else if (!on && w->framed) {
+    /* It may have been shown since. */
+    SetWindowLongW(w->hwnd, GWL_STYLE,
+                   w->framed | (GetWindowLongW(w->hwnd, GWL_STYLE) & (LONG)WS_VISIBLE));
+    w->framed = 0;
+    SetWindowPlacement(w->hwnd, &w->place);
+    SetWindowPos(w->hwnd, NULL, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+  }
+  rwi_shell_fullscreen(s, w->framed != 0);
+}
+
+static void set_enabled(void *ctx, rwi_shell *s, bool on) {
+  (void)ctx;
+  EnableWindow(of_shell(s)->hwnd, on);
+}
+
+static void refresh(void *ctx, rwi_shell *s) {
+  (void)ctx;
+  PostMessageW(of_shell(s)->hwnd, WM_REFRESH, 0u, 0);
+}
+
+/* ---- File dialogs ---- */
+
+#define TYPES 16
+
+/* "png jpg" to "*.png;*.jpg" */
+static WCHAR *patterns_of(const char *extensions) {
+  char patterns[1024];
+  size_t n = 0u;
+  for (const char *e = extensions + strspn(extensions, " "); *e && n + 260u < sizeof(patterns);) {
+    size_t len = strcspn(e, " ");
+    n +=
+        (size_t)snprintf(patterns + n, sizeof(patterns) - n, "%s*.%.*s", n ? ";" : "", (int)len, e);
+    e += len + strspn(e + len, " ");
+  }
+  patterns[n] = '\0';
+  return to_wide(n ? patterns : "*.*", 0u, NULL);
+}
+
+static void set_types(IFileDialog *d, const char *types) {
+  COMDLG_FILTERSPEC specs[TYPES];
+  WCHAR *names[TYPES], *patterns[TYPES];
+  UINT count = 0u;
+  while (types && count < TYPES) {
+    char name[128], extensions[256];
+    types = rwi_shell_next_type(types, name, extensions);
+    names[count] = to_wide(name, 0u, NULL);
+    patterns[count] = patterns_of(extensions);
+    if (count == 0u && extensions[0] && extensions[0] != '*') { /* added to a name without one */
+      WCHAR *first;
+      extensions[strcspn(extensions, " ")] = '\0';
+      first = to_wide(extensions, 0u, NULL);
+      if (first)
+        d->lpVtbl->SetDefaultExtension(d, first);
+      free(first);
+    }
+    specs[count].pszName = names[count] ? names[count] : L"";
+    specs[count].pszSpec = patterns[count] ? patterns[count] : L"*.*";
+    ++count;
+  }
+  if (count > 0u)
+    d->lpVtbl->SetFileTypes(d, count, specs);
+  while (count > 0u) {
+    --count;
+    free(names[count]);
+    free(patterns[count]);
+  }
+}
+
+static void set_folder(IFileDialog *d, const char *folder) {
+  WCHAR *wide = to_wide(folder, 0u, NULL);
+  IShellItem *item = NULL;
+  for (WCHAR *c = wide; c && *c; ++c)
+    *c = *c == L'/' ? L'\\' : *c;
+  if (wide && SUCCEEDED(SHCreateItemFromParsingName(wide, NULL, &IID_IShellItem, (void **)&item))) {
+    d->lpVtbl->SetFolder(d, item);
+    item->lpVtbl->Release(item);
+  }
+  free(wide);
+}
+
+/* Appends the path of a file, with its end. Releases the file. */
+static void add_file(IShellItem *item, char **all, size_t *size) {
+  WCHAR *wide = NULL;
+  char *path = NULL, *more;
+  if (SUCCEEDED(item->lpVtbl->GetDisplayName(item, SIGDN_FILESYSPATH, &wide)))
+    path = to_utf8(wide);
+  if (path && (more = realloc(*all, *size + strlen(path) + 1u)) != NULL) {
+    memcpy(more + *size, path, strlen(path) + 1u);
+    *size += strlen(path) + 1u;
+    *all = more;
+  }
+  free(path);
+  CoTaskMemFree(wide);
+  item->lpVtbl->Release(item);
+}
+
+static void take_files(IFileDialog *d, bool several, char **all, size_t *size) {
+  IFileOpenDialog *open = NULL;
+  IShellItemArray *items = NULL;
+  IShellItem *item = NULL;
+  DWORD count = 0u;
+  if (!several) {
+    if (SUCCEEDED(d->lpVtbl->GetResult(d, &item)))
+      add_file(item, all, size);
+    return;
+  }
+  if (FAILED(d->lpVtbl->QueryInterface(d, &IID_IFileOpenDialog, (void **)&open)))
+    return;
+  if (SUCCEEDED(open->lpVtbl->GetResults(open, &items))) {
+    items->lpVtbl->GetCount(items, &count);
+    for (DWORD i = 0u; i < count; ++i) {
+      if (SUCCEEDED(items->lpVtbl->GetItemAt(items, i, &item)))
+        add_file(item, all, size);
+    }
+    items->lpVtbl->Release(items);
+  }
+  open->lpVtbl->Release(open);
+}
+
+/* Returns when the dialog is over. Until then it handles the messages of all windows, and this one
+ * is disabled. */
+static void ask_files(void *ctx, rwi_shell *s, const rw_file_opts *o) {
+  const bool save = o->mode == RW_FILE_SAVE, several = o->mode == RW_FILE_OPEN_SEVERAL;
+  WCHAR *title = o->title ? to_wide(o->title, 0u, NULL) : NULL;
+  WCHAR *name = o->name ? to_wide(o->name, 0u, NULL) : NULL;
+  IFileDialog *d = NULL;
+  DWORD options = 0u;
+  char *all = NULL;
+  size_t size = 0u;
+  (void)ctx;
+  if (SUCCEEDED(CoCreateInstance(save ? &CLSID_FileSaveDialog : &CLSID_FileOpenDialog, NULL,
+                                 CLSCTX_INPROC_SERVER, &IID_IFileDialog, (void **)&d))) {
+    d->lpVtbl->GetOptions(d, &options);
+    options |= FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | (several ? FOS_ALLOWMULTISELECT : 0u) |
+               (o->mode == RW_FILE_FOLDER ? FOS_PICKFOLDERS : 0u);
+    d->lpVtbl->SetOptions(d, options);
+    if (title)
+      d->lpVtbl->SetTitle(d, title);
+    if (name && save)
+      d->lpVtbl->SetFileName(d, name);
+    if (o->folder)
+      set_folder(d, o->folder);
+    if (o->mode != RW_FILE_FOLDER)
+      set_types(d, o->types);
+    if (d->lpVtbl->Show(d, of_shell(s)->hwnd) == S_OK)
+      take_files(d, several, &all, &size);
+    d->lpVtbl->Release(d);
+  }
+  free(title);
+  free(name);
+  rw_ui_files_chosen(s->ui, all, size);
+  free(all);
+}
+
+/* ---- Windows ---- */
+
+static const WCHAR class_name[] = L"RazorWingsWindow";
+
+static rwi_shell *open_window(void *ctx, const rw_app *app, rwi_shell *owner, bool modal);
+
+/* The structure lives longer than the window: no more messages are for it. */
+static void close_window(void *ctx, rwi_shell *s) {
+  win32 *w = of_shell(s);
+  (void)ctx;
+  RevokeDragDrop(w->hwnd);
+  SetWindowLongPtrW(w->hwnd, GWLP_USERDATA, 0);
+  rwi_shell_lose_gpu(s); /* it uses a part of the window */
+  DestroyWindow(w->hwnd);
+  rwi_shell_stop(s);
+  for (int i = 0; i < 2; ++i) {
+    if (w->icons[i])
+      DestroyIcon(w->icons[i]);
+  }
+  free(w);
+}
+
+static const rwi_platform platform = {.open = open_window,
+                                      .close = close_window,
+                                      .set_title = set_title,
+                                      .set_icon = set_icon,
+                                      .set_fullscreen = set_fullscreen,
+                                      .set_enabled = set_enabled,
+                                      .refresh = refresh,
+                                      .ask_files = ask_files};
+
+static rwi_shell *open_window(void *ctx, const rw_app *app, rwi_shell *owner, bool modal) {
+  static IDropTargetVtbl target = {target_query, target_count, target_count, target_enter,
+                                   target_over,  target_leave, target_drop};
+  process *p = ctx;
+  win32 *w = calloc(1u, sizeof(*w));
+  const rw_clipboard clipboard = {w, clipboard_write, clipboard_read};
+  WCHAR *title;
+  SIZE size;
+  if (!w)
+    return NULL;
+  w->p = p;
+  rwi_shell_start(&w->shell, app, owner, &platform, p, wake, w);
+  rw_ui_set_clipboard(w->shell.ui, clipboard);
+  if (p->still)
+    rw_set_motion(w->shell.ui, false);
+  title = to_wide(w->shell.title, 0u, NULL);
+  size = outer_size(owner ? of_shell(owner)->hwnd : NULL, w->shell.app.width, w->shell.app.height);
+  CreateWindowExW(0, class_name, title ? title : L"", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
+                  CW_USEDEFAULT, size.cx, size.cy, modal ? of_shell(owner)->hwnd : NULL, NULL,
+                  p->instance, w); /* sets w->hwnd */
+  free(title);
+  if (!w->hwnd) {
+    /* Not in the list of windows any more, if it was one of several. */
+    for (rwi_shell *s = &p->main->shell; owner && s; s = s->next) {
+      if (s->next == &w->shell)
+        s->next = NULL;
+    }
+    rwi_shell_stop(&w->shell);
+    free(w);
+    return NULL;
+  }
+  w->target.lpVtbl = &target;
+  if (p->ole)
+    RegisterDragDrop(w->hwnd, &w->target);
+  ShowWindow(w->hwnd, owner ? SW_SHOW : SW_SHOWDEFAULT);
+  return &w->shell;
+}
+
 /* The timer of the system is too coarse for smooth motion. Returns false if there is nothing to
  * wait for, as without a desktop compositor. */
-static bool wait_for_picture(win32 *w) {
+static bool wait_for_picture(const process *p) {
   LARGE_INTEGER before, after, per_second;
-  if (!w->animating || !w->wait_for_picture)
+  bool animating = false;
+  for (win32 *w = p->main; w; w = of_shell(w->shell.next)) {
+    animating = animating || w->animating;
+    if (w->animating)
+      UpdateWindow(w->hwnd);
+  }
+  if (!animating || !p->wait_for_picture)
     return false;
-  UpdateWindow(w->hwnd);
   QueryPerformanceFrequency(&per_second);
   for (int i = 0; i < 2; ++i) { /* the first time it may be about to happen anyway */
     QueryPerformanceCounter(&before);
-    if (w->wait_for_picture() != S_OK)
+    if (p->wait_for_picture() != S_OK)
       return false;
     QueryPerformanceCounter(&after);
     if (after.QuadPart - before.QuadPart > per_second.QuadPart / 2000)
@@ -644,7 +1024,7 @@ static bool wait_for_picture(win32 *w) {
   return false;
 }
 
-static void loop(win32 *w) {
+static void loop(process *p) {
   MSG msg;
   for (;;) {
     while (PeekMessageW(&msg, NULL, 0u, 0u, PM_REMOVE)) {
@@ -653,65 +1033,56 @@ static void loop(win32 *w) {
       TranslateMessage(&msg);
       DispatchMessageW(&msg);
     }
-    if (wait_for_picture(w))
-      update(w);
-    else
+    if (!rwi_shell_sync(&p->main->shell))
+      return;
+    if (wait_for_picture(p)) {
+      for (win32 *w = p->main; w; w = of_shell(w->shell.next)) {
+        if (w->animating)
+          update(w);
+      }
+    } else {
       WaitMessage();
+    }
   }
 }
 
 int rw_app_run(const rw_app *app) {
-  static IDropTargetVtbl target = {target_query, target_count, target_count, target_enter,
-                                   target_over,  target_leave, target_drop};
-  static const WCHAR class_name[] = L"RazorWingsWindow";
-  win32 *w = calloc(1u, sizeof(*w));
-  rw_clipboard clipboard = {w, clipboard_write, clipboard_read};
+  process p;
   WNDCLASSEXW wc;
-  WCHAR *title;
   DWORD processes[2];
-  SIZE size;
-  HWND hwnd;
   BOOL animations = TRUE;
   FARPROC flush;
 
-  if (!w)
-    return 1;
+  ZeroMemory(&p, sizeof(p));
+  p.instance = GetModuleHandleW(NULL);
   /* A console opened only for us (double click in Explorer) is of no use. */
   if (GetConsoleProcessList(processes, 2u) == 1u)
     FreeConsole();
   enable_hidpi();
-  rwi_shell_start(&w->shell, app, wake, w);
-  rw_ui_set_clipboard(w->shell.ui, clipboard);
-  if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0u, &animations, 0u) && !animations)
-    rw_set_motion(w->shell.ui, false);
+  p.still = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0u, &animations, 0u) && !animations;
   flush = GetProcAddress(LoadLibraryW(L"dwmapi.dll"), "DwmFlush");
-  memcpy(&w->wait_for_picture, &flush, sizeof(flush));
+  memcpy(&p.wait_for_picture, &flush, sizeof(flush));
 
   ZeroMemory(&wc, sizeof(wc));
   wc.cbSize = sizeof(wc);
   wc.style = CS_HREDRAW | CS_VREDRAW;
   wc.lpfnWndProc = window_proc;
-  wc.hInstance = GetModuleHandleW(NULL);
+  wc.hInstance = p.instance;
   wc.hIcon = LoadIconW(NULL, (LPCWSTR)IDI_APPLICATION);
   wc.lpszClassName = class_name;
   RegisterClassExW(&wc);
+  wc.style |= CS_OWNDC;
+  wc.lpfnWndProc = picture_proc;
+  wc.lpszClassName = picture_class;
+  RegisterClassExW(&wc);
 
-  title = to_wide(w->shell.app.title, 0u, NULL);
-  size = outer_size(NULL, w->shell.app.width, w->shell.app.height);
-  hwnd = CreateWindowExW(0, class_name, title ? title : L"", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
-                         CW_USEDEFAULT, size.cx, size.cy, NULL, NULL, wc.hInstance, w);
-  free(title);
-  if (hwnd) {
-    bool ole = SUCCEEDED(OleInitialize(NULL));
-    w->target.lpVtbl = &target;
-    if (ole)
-      RegisterDragDrop(hwnd, &w->target);
-    ShowWindow(hwnd, SW_SHOWDEFAULT);
-    loop(w);
-    if (ole)
-      OleUninitialize();
+  p.ole = SUCCEEDED(OleInitialize(NULL));
+  p.main = of_shell(open_window(&p, app, NULL, false));
+  if (p.main) {
+    loop(&p);
+    close_window(&p, &p.main->shell);
   }
-  rwi_shell_stop(&w->shell);
-  free(w);
-  return hwnd ? 0 : 1;
+  if (p.ole)
+    OleUninitialize();
+  return p.main ? 0 : 1;
 }

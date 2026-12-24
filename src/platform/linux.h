@@ -31,4 +31,16 @@ size_t rwi_files_of_uris(char *text);
 /* Writes to a pipe. The reader may be slow, or gone. */
 void rwi_write_all(int fd, const char *text, size_t len);
 
+/* ---- dialogs_linux.c ---- */
+
+/* A file dialog on its way. `parent` is a window as the desktop portal wants it, or "". NULL if
+ * there is nothing that could show one. */
+typedef struct rwi_dialog rwi_dialog;
+rwi_dialog *rwi_dialog_open(const rw_file_opts *opts, const char *parent);
+/* To poll for input; may change with rwi_dialog_poll. */
+int rwi_dialog_fd(const rwi_dialog *d);
+/* To call when there is some. True if the dialog is over: for rw_ui_files_chosen. */
+bool rwi_dialog_poll(rwi_dialog *d, const char **files, size_t *size);
+void rwi_dialog_close(rwi_dialog *d); /* also one that is still open; NULL is allowed */
+
 #endif /* RWI_LINUX_H */

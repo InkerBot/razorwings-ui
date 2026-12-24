@@ -1,5 +1,6 @@
 /* The OpenGL component: draws into a texture, which the GPU shows (see display.h) or which is
  * copied to memory. */
+#include "api.h"
 #include "display.h"
 
 #include "../core/internal.h"
@@ -7,55 +8,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum {
-  GL_COLOR_BUFFER_BIT = 0x4000,
-  GL_SCISSOR_TEST = 0x0c11,
-  GL_UNSIGNED_BYTE = 0x1401,
-  GL_RGBA = 0x1908,
-  GL_EXTENSIONS = 0x1f03,
-  GL_NEAREST = 0x2600,
-  GL_RGB8 = 0x8051,
-  GL_RGBA8 = 0x8058,
-  GL_BGRA = 0x80e1,
-  GL_DEPTH_STENCIL_ATTACHMENT = 0x821a,
-  GL_PIXEL_PACK_BUFFER = 0x88eb,
-  GL_DEPTH24_STENCIL8 = 0x88f0,
-  GL_READ_FRAMEBUFFER = 0x8ca8,
-  GL_DRAW_FRAMEBUFFER = 0x8ca9,
-  GL_COLOR_ATTACHMENT0 = 0x8ce0,
-  GL_FRAMEBUFFER = 0x8d40,
-  GL_RENDERBUFFER = 0x8d41,
-  GL_MAX_SAMPLES = 0x8d57
-};
-
-/* Functions used, without their gl prefix. */
-#define GL_FUNCTIONS(F)                                                                            \
-  F(const char *, GetString, (unsigned))                                                           \
-  F(void, GetIntegerv, (unsigned, int *))                                                          \
-  F(void, GenRenderbuffers, (int, unsigned *))                                                     \
-  F(void, BindRenderbuffer, (unsigned, unsigned))                                                  \
-  F(void, RenderbufferStorageMultisample, (unsigned, int, unsigned, int, int))                     \
-  F(void, GenTextures, (int, unsigned *))                                                          \
-  F(void, DeleteTextures, (int, const unsigned *))                                                 \
-  F(void, BindTexture, (unsigned, unsigned))                                                       \
-  F(void, FramebufferTexture2D, (unsigned, unsigned, unsigned, unsigned, int))                     \
-  F(void, GenFramebuffers, (int, unsigned *))                                                      \
-  F(void, BindFramebuffer, (unsigned, unsigned))                                                   \
-  F(void, FramebufferRenderbuffer, (unsigned, unsigned, unsigned, unsigned))                       \
-  F(void, BlitFramebuffer, (int, int, int, int, int, int, int, int, unsigned, unsigned))           \
-  F(void, Viewport, (int, int, int, int))                                                          \
-  F(unsigned char, IsEnabled, (unsigned))                                                          \
-  F(void, Enable, (unsigned))                                                                      \
-  F(void, Disable, (unsigned))                                                                     \
-  F(void, BindBuffer, (unsigned, unsigned))                                                        \
-  F(void, ReadPixels, (int, int, int, int, unsigned, unsigned, void *))
-
 typedef struct rwi_gl_scene {
   struct rwi_gl_scene *next; /* of all that are open */
   rwi_gl_context context;
-#define F(type, name, args) type(*name) args;
-  GL_FUNCTIONS(F)
-#undef F
+  rwi_gl_api gl;
   int w, h, samples, max_samples;
   bool used;       /* its owner has drawn into it before */
   bool blue_first; /* can read pixels in the order that we need */
@@ -77,23 +33,17 @@ static rwi_gl_scene *scenes;
 /* ---- Context ---- */
 
 static bool open_scene(rwi_gl_scene *g, void *display) {
-  if (!rwi_gl_open(&g->context, display) || !rwi_gl_enter(&g->context))
+  if (!rwi_gl_open(&g->context, display) || !rwi_gl_enter(&g->context) || !rwi_gl_load(&g->gl))
     return false;
-#define F(type, name, args)                                                                        \
-  *(void **)&g->name = rwi_gl_function("gl" #name);                                                \
-  if (!g->name)                                                                                    \
-    return false;
-  GL_FUNCTIONS(F)
-#undef F
-  g->GetIntegerv(GL_MAX_SAMPLES, &g->max_samples);
+  g->gl.GetIntegerv(GL_MAX_SAMPLES, &g->max_samples);
   g->blue_first =
-      RWI_GL_DESKTOP || strstr(g->GetString(GL_EXTENSIONS), "GL_EXT_read_format_bgra") != NULL;
-  g->GenRenderbuffers(1, &g->color);
-  g->GenRenderbuffers(1, &g->depth);
-  g->GenRenderbuffers(1, &g->upright);
-  g->GenFramebuffers(1, &g->texture_frame);
-  g->GenFramebuffers(1, &g->color_frame);
-  g->GenFramebuffers(1, &g->upright_frame);
+      RWI_GL_DESKTOP || strstr(g->gl.GetString(GL_EXTENSIONS), "GL_EXT_read_format_bgra") != NULL;
+  g->gl.GenRenderbuffers(1, &g->color);
+  g->gl.GenRenderbuffers(1, &g->depth);
+  g->gl.GenRenderbuffers(1, &g->upright);
+  g->gl.GenFramebuffers(1, &g->texture_frame);
+  g->gl.GenFramebuffers(1, &g->color_frame);
+  g->gl.GenFramebuffers(1, &g->upright_frame);
   return true;
 }
 
@@ -110,6 +60,12 @@ static void drop_picture(rwi_gl_scene *g) {
 static void close_scene(rwi_gl_scene *g) {
   rwi_gl_scene *next = g->next;
   drop_picture(g);
+  if (RWI_GL_SHARES && g->texture && rwi_gl_enter(&g->context)) { /* these would stay */
+    g->gl.DeleteTextures(1, &g->texture);
+    g->gl.DeleteRenderbuffers(1, &g->color);
+    g->gl.DeleteRenderbuffers(1, &g->depth);
+    g->gl.DeleteRenderbuffers(1, &g->upright);
+  }
   rwi_gl_close(&g->context);
   memset(g, 0, sizeof(*g));
   g->next = next;
@@ -134,7 +90,7 @@ static bool enter(rw_gl *gl, void *display) {
     scenes = g;
   }
   if (g->context.context && (!display || g->context.display == display) &&
-      rwi_gl_enter(&g->context))
+      rwi_gl_enter(&g->context) && !rwi_gl_was_reset(&g->gl))
     return true;
   close_scene(g);
   if (open_scene(g, display))
@@ -147,9 +103,9 @@ static bool enter(rw_gl *gl, void *display) {
 /* ---- Drawing ---- */
 
 static void attach(rwi_gl_scene *g, unsigned point, unsigned buffer, unsigned format, int samples) {
-  g->BindRenderbuffer(GL_RENDERBUFFER, buffer);
-  g->RenderbufferStorageMultisample(GL_RENDERBUFFER, samples, format, g->w, g->h);
-  g->FramebufferRenderbuffer(GL_FRAMEBUFFER, point, GL_RENDERBUFFER, buffer);
+  g->gl.BindRenderbuffer(GL_RENDERBUFFER, buffer);
+  g->gl.RenderbufferStorageMultisample(GL_RENDERBUFFER, samples, format, g->w, g->h);
+  g->gl.FramebufferRenderbuffer(GL_FRAMEBUFFER, point, GL_RENDERBUFFER, buffer);
 }
 
 static unsigned drawn_into(const rwi_gl_scene *g) {
@@ -163,15 +119,15 @@ static void resize(rwi_gl_scene *g, int w, int h, int samples, bool share) {
   g->h = h;
   g->samples = samples;
   if (g->texture)
-    g->DeleteTextures(1, &g->texture);
-  g->GenTextures(1, &g->texture);
-  g->BindTexture(RWI_GL_TEXTURE, g->texture);
+    g->gl.DeleteTextures(1, &g->texture);
+  g->gl.GenTextures(1, &g->texture);
+  g->gl.BindTexture(RWI_GL_TEXTURE, g->texture);
   g->image = rwi_gl_image(&g->context, g->texture, w, h, share);
   g->serial = ++last;
-  g->BindTexture(RWI_GL_TEXTURE, 0u);
-  g->BindFramebuffer(GL_FRAMEBUFFER, g->texture_frame);
-  g->FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, RWI_GL_TEXTURE, g->texture, 0);
-  g->BindFramebuffer(GL_FRAMEBUFFER, drawn_into(g));
+  g->gl.BindTexture(RWI_GL_TEXTURE, 0u);
+  g->gl.BindFramebuffer(GL_FRAMEBUFFER, g->texture_frame);
+  g->gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, RWI_GL_TEXTURE, g->texture, 0);
+  g->gl.BindFramebuffer(GL_FRAMEBUFFER, drawn_into(g));
   if (samples > 0)
     attach(g, GL_COLOR_ATTACHMENT0, g->color, GL_RGBA8, samples);
   attach(g, GL_DEPTH_STENCIL_ATTACHMENT, g->depth, GL_DEPTH24_STENCIL8, samples);
@@ -180,13 +136,14 @@ static void resize(rwi_gl_scene *g, int w, int h, int samples, bool share) {
 /* From one framebuffer to another, upside down if `turn`. */
 static void copy(rwi_gl_scene *g, unsigned from, unsigned to, bool turn) {
   const int w = g->w, h = g->h;
-  unsigned char scissor = g->IsEnabled(GL_SCISSOR_TEST); /* would cut off the copy as well */
-  g->Disable(GL_SCISSOR_TEST);
-  g->BindFramebuffer(GL_READ_FRAMEBUFFER, from);
-  g->BindFramebuffer(GL_DRAW_FRAMEBUFFER, to);
-  g->BlitFramebuffer(0, 0, w, h, 0, turn ? h : 0, w, turn ? 0 : h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+  unsigned char scissor = g->gl.IsEnabled(GL_SCISSOR_TEST); /* would cut off the copy as well */
+  g->gl.Disable(GL_SCISSOR_TEST);
+  g->gl.BindFramebuffer(GL_READ_FRAMEBUFFER, from);
+  g->gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, to);
+  g->gl.BlitFramebuffer(0, 0, w, h, 0, turn ? h : 0, w, turn ? 0 : h, GL_COLOR_BUFFER_BIT,
+                        GL_NEAREST);
   if (scissor)
-    g->Enable(GL_SCISSOR_TEST);
+    g->gl.Enable(GL_SCISSOR_TEST);
 }
 
 /* Brings the texture up to date. The context is current after that only if there was something to
@@ -210,8 +167,8 @@ static bool draw(rw_gl *gl, const rw_ui *ui, int w, int h) {
   frame.fresh = !g->used;
   frame.framebuffer = drawn_into(g);
   g->used = true;
-  g->BindFramebuffer(GL_FRAMEBUFFER, frame.framebuffer);
-  g->Viewport(0, 0, w, h);
+  g->gl.BindFramebuffer(GL_FRAMEBUFFER, frame.framebuffer);
+  g->gl.Viewport(0, 0, w, h);
   gl->draw(&frame, gl->user);
   if (g->samples > 0)
     copy(g, g->color_frame, g->texture_frame, false);
@@ -252,13 +209,14 @@ static bool read_back(rwi_gl_scene *g) {
     return false;
   if (!g->pixels) {
     g->pixels = rwi_alloc(count * sizeof(*g->pixels));
-    g->BindFramebuffer(GL_FRAMEBUFFER, g->upright_frame);
+    g->gl.BindFramebuffer(GL_FRAMEBUFFER, g->upright_frame);
     attach(g, GL_COLOR_ATTACHMENT0, g->upright, GL_RGB8, 0);
   }
   copy(g, g->texture_frame, g->upright_frame, true);
-  g->BindFramebuffer(GL_READ_FRAMEBUFFER, g->upright_frame);
-  g->BindBuffer(GL_PIXEL_PACK_BUFFER, 0u);
-  g->ReadPixels(0, 0, g->w, g->h, g->blue_first ? GL_BGRA : GL_RGBA, GL_UNSIGNED_BYTE, g->pixels);
+  g->gl.BindFramebuffer(GL_READ_FRAMEBUFFER, g->upright_frame);
+  g->gl.BindBuffer(GL_PIXEL_PACK_BUFFER, 0u);
+  g->gl.ReadPixels(0, 0, g->w, g->h, g->blue_first ? GL_BGRA : GL_RGBA, GL_UNSIGNED_BYTE,
+                   g->pixels);
   if (!g->blue_first)
     swap_red_and_blue(g->pixels, count);
   g->read = g->drawn;
@@ -271,7 +229,7 @@ static void paint_scene(rw_canvas *cv, rw_rect r, const void *data) {
   static const char message[] = "OpenGL is not available";
   const rwi_scene *s = data;
   const rw_theme *t = &s->ui->theme;
-  const uint32_t opacity = s->color >> 24;
+  const uint32_t opacity = (uint32_t)s->opacity;
   if (draw(s->gl, s->ui, r.w * cv->scale, r.h * cv->scale) && read_back(s->gl->scene)) {
     const rwi_gl_scene *g = s->gl->scene;
     rw_image image = {g->pixels, g->w, g->h, 0u};
@@ -281,8 +239,8 @@ static void paint_scene(rw_canvas *cv, rw_rect r, const void *data) {
       rw_canvas_image_part(cv, r, &image, (rw_rect){0, 0, g->w, g->h}, opacity << 24 | 0xffffffu);
   } else {
     rw_canvas_rrect(cv, r, 0, t->tone[RW_TONE_NEUTRAL].bg, t->line);
-    rw_canvas_text(cv, r.x + 8, r.y + (r.h - RW_LINE_H) / 2, message, sizeof(message) - 1u, 1,
-                   t->text_muted);
+    rw_canvas_text(cv, r.x + 8, r.y + (r.h - rw_font_text_height(cv->font)) / 2, message,
+                   sizeof(message) - 1u, t->text_muted);
   }
 }
 
@@ -293,8 +251,8 @@ void rw_gl_changed(rw_gl *gl) { ++gl->version; }
 rw_interaction rw_gl_show(rw_ui *ui, const char *id, rw_gl *gl, int w, int h, unsigned flags) {
   rw_rect r = rw_layout(ui, w, h);
   rw_interaction it = rw_interact(ui, rw_make_id(ui, id), r, flags);
-  ui->display_functions = &rwi_display_gpu;
-  rwi_draw_scene(ui, r, paint_scene, gl, gl->version);
+  const rwi_scene s = {gl, ui, gl->version, (uint64_t)(rw_get_opacity(ui) * 255.0f + 0.5f)};
+  rwi_draw_custom(ui, RWI_CMD_SCENE, r, paint_scene, &s, sizeof(s));
   if (it.focus_ring)
     rw_draw_panel(ui, r, 0, 0u, rw_get_theme(ui)->text);
   return it;

@@ -125,7 +125,7 @@ void rw_disabled_end(rw_ui *ui);
 typedef struct rw_list {
   int index;
   /* private */
-  int count, row_h, last, top, base;
+  int count, row_h, last, top, base, options;
   bool open;
 } rw_list;
 rw_list rw_list_begin(rw_ui *ui, int count, int row_h);
@@ -209,13 +209,19 @@ void rw_toastf(rw_ui *ui, rw_tone tone, const char *fmt, ...) RW_PRINTF(3, 4);
 bool rw_copy(rw_ui *ui, const char *text);
 /* Clipboard text, or "" if there is none. Valid until the next call. */
 const char *rw_paste(rw_ui *ui);
-void rw_quit(rw_ui *ui);
+void rw_quit(rw_ui *ui); /* closes the window; the app ends with the one of rw_app */
 
 void rw_set_theme(rw_ui *ui, const rw_theme *theme);
 const rw_theme *rw_get_theme(const rw_ui *ui);
-/* See font.h, also for text beyond ASCII. The font is not copied. */
+/* The font of the window, see font.h. It has to exist for as long as it is used. NULL = the
+ * built-in one. */
 void rw_set_font(rw_ui *ui, const rw_font *font);
+/* The one that is used right now. */
 const rw_font *rw_get_font(const rw_ui *ui);
+/* Another font for what follows. For a different size or weight of the current one:
+ *   RW_FONT_SCOPE(ui, rw_font_variant(rw_get_font(ui), 1.5f, 700, false)) rw_text(ui, "Big");  */
+void rw_font_push(rw_ui *ui, const rw_font *font);
+void rw_font_pop(rw_ui *ui);
 /* User zoom in whole steps, relative to the display scale. Ctrl with +, - and 0 do the same. */
 void rw_zoom_by(rw_ui *ui, int steps);
 void rw_zoom_reset(rw_ui *ui);
@@ -247,10 +253,14 @@ void rw_wake(rw_ui *ui);
 #define RW_SCROLL(ui, id) RWI_SCOPE(rw_scroll_begin(ui, id, 0), rw_scroll_end(ui))
 #define RW_LAZY(ui, estimate) RWI_SCOPE_IF(rw_lazy_begin(ui, estimate), rw_lazy_end(ui))
 #define RW_DISABLED(ui, when) RWI_SCOPE(rw_disabled_begin(ui, when), rw_disabled_end(ui))
+#define RW_FONT_SCOPE(ui, font) RWI_SCOPE(rw_font_push(ui, font), rw_font_pop(ui))
 #define RW_CARD(ui) RWI_SCOPE(rw_card_begin(ui), rw_card_end(ui))
 #define RW_MODAL(ui, title, open) RWI_SCOPE_IF(rw_modal_begin(ui, title, open), rw_modal_end(ui))
 #define RW_MENU(ui, label) RWI_SCOPE_IF(rw_menu_begin(ui, label), rw_menu_end(ui))
 #define RW_SUBMENU(ui, label) RWI_SCOPE_IF(rw_submenu_begin(ui, label), rw_submenu_end(ui))
+#define RW_MENU_BAR(ui) RWI_SCOPE(rw_menu_bar_begin(ui), rw_menu_bar_end(ui))
+#define RW_FORM(ui, id) RWI_SCOPE(rw_form_begin(ui, id), rw_form_end(ui))
+#define RW_TABLE_CELL(ui, table) RWI_SCOPE(rw_table_cell_begin(ui, table), rw_table_cell_end(ui))
 #define RW_CONTEXT_MENU(ui, id) RWI_SCOPE_IF(rw_context_menu_begin(ui, id), rw_menu_end(ui))
 #define RW_TREE(ui, label, open) RWI_SCOPE_IF(rw_tree_begin(ui, label, open), rw_tree_end(ui))
 

@@ -9,7 +9,8 @@ typedef struct rwi_edit {
   char *text; /* NUL-terminated */
   int cap;    /* including the NUL */
   int len;
-  int caret, anchor; /* the selection lies between them */
+  int caret, anchor;     /* the selection lies between them */
+  struct rwi_undo *undo; /* hears about every change, can be NULL */
 } rwi_edit;
 
 /* Wraps `text`; caret and anchor are moved to valid positions if necessary. */

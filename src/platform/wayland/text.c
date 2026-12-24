@@ -101,14 +101,18 @@ static const char *drag_type(const wayland *x) {
 }
 
 static void drag_moved(wayland *x, int fixed_x, int fixed_y) {
-  x->drag_x = fixed_to_pixels(x, fixed_x);
-  x->drag_y = fixed_to_pixels(x, fixed_y);
-  if (x->drag.id && x->drag_inside && drag_type(x))
-    rw_ui_drag_over(x->shell.ui, drag_type(x), x->drag_x, x->drag_y);
+  if (!x->drag_over)
+    return;
+  x->drag_x = fixed_to_pixels(x->drag_over, fixed_x);
+  x->drag_y = fixed_to_pixels(x->drag_over, fixed_y);
+  if (x->drag.id && drag_type(x))
+    rw_ui_drag_over(x->drag_over->shell.ui, drag_type(x), x->drag_x, x->drag_y);
 }
 
 static void drag_ends(wayland *x) {
-  rw_ui_drag_leave(x->shell.ui); /* means nothing after a drop */
+  if (x->drag_over)
+    rw_ui_drag_leave(x->drag_over->shell.ui); /* means nothing after a drop */
+  x->drag_over = NULL;
   replace_offer(x, &x->drag, 0u);
 }
 
@@ -116,7 +120,7 @@ static void drag_dropped(wayland *x) {
   char *data = receive(x, x->drag.id, x->drag.files ? file_list : text_types[x->drag.type]);
   if (!data)
     return;
-  rw_ui_drag_drop(x->shell.ui, drag_type(x), x->drag_x, x->drag_y, data,
+  rw_ui_drag_drop(x->drag_over->shell.ui, drag_type(x), x->drag_x, x->drag_y, data,
                   x->drag.files ? rwi_files_of_uris(data) : strlen(data));
   free(data);
   if (x->data_version >= 3u && x->drag_accepted && x->drag_action != 0u)
@@ -125,7 +129,7 @@ static void drag_dropped(wayland *x) {
 
 void rwi_drag_answer(wayland *x) {
   enum { COPY = 1 };
-  bool accepted = x->drag.id && x->drag_inside && rw_ui_drag_accepted(x->shell.ui);
+  bool accepted = x->drag.id && x->drag_over && rw_ui_drag_accepted(x->drag_over->shell.ui);
   if (!x->drag.id || accepted == x->drag_accepted)
     return;
   x->drag_accepted = accepted;
@@ -162,8 +166,12 @@ void rwi_data_event(wayland *x) {
     break;
   case ON_DRAG_ENTER: {
     int fx, fy;
+    uint32_t surface;
     x->drag_serial = rwi_wl_uint(w);
-    x->drag_inside = rwi_wl_uint(w) == x->surface;
+    surface = rwi_wl_uint(w);
+    x->drag_over = rwi_window_of(x, surface);
+    if (x->drag_over && x->drag_over->surface != surface)
+      x->drag_over = NULL;
     fx = rwi_wl_int(w);
     fy = rwi_wl_int(w);
     replace_offer(x, &x->drag, rwi_wl_uint(w));
@@ -188,7 +196,7 @@ void rwi_data_event(wayland *x) {
       drag_ends(x);
     break;
   case ON_DROP:
-    if (x->drag.id && x->drag_inside && drag_type(x))
+    if (x->drag.id && x->drag_over && drag_type(x))
       drag_dropped(x);
     if (x->drag.id)
       drag_ends(x);
@@ -224,15 +232,18 @@ static void replace_text(char **slot, const char *text) {
   *slot = text && text[0] ? strdup(text) : NULL;
 }
 
+static window *text_window(const wayland *x) { return x->text_window ? x->text_window : x->main; }
+
 void rwi_text_event(wayland *x) {
   rwi_wl *w = &x->wl;
-  rw_ui *ui = x->shell.ui;
+  rw_ui *ui = text_window(x)->shell.ui;
   switch (w->event) {
   case ON_TEXT_ENTER:
   case ON_TEXT_LEAVE:
     x->text_entered = w->event == ON_TEXT_ENTER;
     x->text_session = 0u; /* everything has to be told again */
     rw_ui_compose(ui, "", 0);
+    x->text_window = x->text_entered ? rwi_window_of(x, rwi_wl_uint(w)) : NULL;
     break;
   case ON_TEXT_PREEDIT:
     replace_text(&x->preedit, rwi_wl_string(w));
@@ -265,10 +276,11 @@ void rwi_text_event(wayland *x) {
 void rwi_text_update(wayland *x) {
   enum { HIDDEN = 0x40, SENSITIVE = 0x80, MULTILINE = 0x200, NORMAL = 0, PASSWORD = 8 };
   rwi_wl *w = &x->wl;
-  rw_ui *ui = x->shell.ui;
+  const window *v = text_window(x);
+  rw_ui *ui = v->shell.ui;
   uint32_t session = rw_ui_text_session(ui);
   bool fresh = session != x->text_session;
-  rw_rect caret = rwi_shell_caret(&x->shell);
+  rw_rect caret = rwi_shell_caret(&v->shell);
   int at, anchor;
   const char *text;
 
@@ -301,9 +313,9 @@ void rwi_text_update(wayland *x) {
     rwi_wl_send(w, x->text_input, TEXT_INPUT_SET_TEXT_CHANGE_CAUSE, "u",
                 x->text_changed_by_method ? 0u : 1u);
   }
-  rwi_wl_send(w, x->text_input, TEXT_INPUT_SET_CURSOR_RECTANGLE, "uuuu", caret.x * 120 / x->scale,
-              caret.y * 120 / x->scale, (caret.w * 120 + x->scale - 1) / x->scale,
-              (caret.h * 120 + x->scale - 1) / x->scale);
+  rwi_wl_send(w, x->text_input, TEXT_INPUT_SET_CURSOR_RECTANGLE, "uuuu", caret.x * 120 / v->scale,
+              caret.y * 120 / v->scale, (caret.w * 120 + v->scale - 1) / v->scale,
+              (caret.h * 120 + v->scale - 1) / v->scale);
   rwi_wl_send(w, x->text_input, TEXT_INPUT_COMMIT, "");
   x->text_changed_by_method = false;
 }

@@ -30,16 +30,17 @@ static inline int rwi_next_target(const rwi_gpu_layer *g) {
 }
 
 static inline bool rwi_draw_target(rwi_gpu_layer *g, rwi_shell *shell, int target) {
+  const rw_rect *dirty;
+  int count;
   if (!g->surfaces[target]) {
-    const rwi_display_functions *gpu = rwi_display_functions_of(shell->ui);
     rwi_dmabuf m = {0};
-    if (!gpu->export(shell->display, target, g->width, g->height, &m)) {
+    if (!rwi_display_export(shell->display, target, g->width, g->height, &m)) {
       rwi_shell_lose_gpu(shell);
       return false;
     }
     g->surfaces[target] = m.surface;
   }
-  return rwi_shell_show(shell, target, g->width, g->height);
+  return rwi_shell_show(shell, target, &dirty, &count);
 }
 
 /* Paints and shows the window in `parent`. False if the GPU does not do that: then everything has
@@ -48,8 +49,11 @@ static inline bool rwi_gpu_show(rwi_gpu_layer *g, rwi_shell *shell, CALayer *par
                                 CGFloat scale) {
   const int width = (int)(size.width * scale + 0.5), height = (int)(size.height * scale + 0.5);
   int target;
-  if (!rwi_shell_use_gpu(shell, &rwi_no_window))
+  if (!rwi_shell_use_gpu(shell, &rwi_no_window)) { /* perhaps not any more */
+    [g->layer removeFromSuperlayer];
+    g->layer = nil;
     return false;
+  }
   if (!g->layer || g->width != width || g->height != height) {
     memset(g->surfaces, 0, sizeof(g->surfaces));
     g->width = width;

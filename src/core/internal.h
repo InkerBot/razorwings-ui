@@ -2,9 +2,13 @@
 #ifndef RWI_INTERNAL_H
 #define RWI_INTERNAL_H
 
+#include "../text/fonts.h"
+
 #include <razorwings/drag.h>
 #include <razorwings/host.h>
 #include <razorwings/motion.h>
+#include <razorwings/path.h>
+#include <razorwings/surface.h>
 #include <razorwings/text.h>
 #include <razorwings/widgets.h>
 
@@ -32,11 +36,15 @@ typedef enum rwi_cmd_type {
   RWI_CMD_IMAGE,
   RWI_CMD_CUSTOM,
   RWI_CMD_EFFECT,
-  RWI_CMD_SCENE /* a CUSTOM command that the GPU can take over */
+  /* CUSTOM commands whose data is known, so that the GPU can do them as well */
+  RWI_CMD_IMAGE_PART,
+  RWI_CMD_SHAPE,
+  RWI_CMD_SURFACE,
+  RWI_CMD_SCENE
 } rwi_cmd_type;
 
 typedef struct rwi_cmd {
-  uint8_t type, layer, size;
+  uint8_t type, layer;
   int radius;
   rw_rect rect; /* LINE: the end points */
   rw_rect clip; /* never larger than what the command can touch: damage tracking relies on it */
@@ -44,7 +52,7 @@ typedef struct rwi_cmd {
   uint32_t data_len; /* bytes in rw_ui.data */
   /* from here on not hashed */
   uint32_t data;
-  uint64_t key; /* EFFECT: hash of everything the result depends on; SCENE: version */
+  uint64_t key; /* EFFECT: hash of everything the result depends on */
 } rwi_cmd;
 
 typedef struct rwi_hit {
@@ -66,6 +74,35 @@ typedef struct rwi_tab_stop {
   unsigned flags;
   int layer;
 } rwi_tab_stop;
+
+/* ---- Options; see options.c ---- */
+
+/* What a group remembers (rw_state). Marks count from 1. */
+enum {
+  RWI_MARK,
+  RWI_REVEAL,  /* the mark has to be brought into view... */
+  RWI_REACHED, /* ...and the option told about it, as soon as it is built */
+  RWI_FRESH,   /* the popup has just opened, or the focus has just come: */
+  RWI_CURRENT  /* the last one with RW_CURRENT */
+};
+enum { RWI_FRESH_POINTER = 1, RWI_FRESH_KEY };
+
+typedef struct rwi_group {
+  rw_id id;
+  int *state;
+  int layer, columns;
+  int count;   /* options so far, including rows that have not been built */
+  int options; /* that have been built */
+  int outer;   /* the group around it, or -1 */
+  bool popup, beside, has_current;
+} rwi_group;
+
+typedef struct rwi_option {
+  rw_id id;
+  unsigned flags;
+  int group, index;
+  bool off, seen;
+} rwi_option;
 
 /* ---- Layout ---- */
 
@@ -110,7 +147,7 @@ enum { RWI_CONTENT_H = 2 * RWI_SCROLL_AXIS, RWI_CONTENT_W };
 /* What a container changes and has to put back when it closes. */
 typedef struct rwi_outside {
   rw_rect clip;
-  int layer, opacity, popup_depth;
+  int layer, opacity, popup_depth, group;
   rw_id last_id;
   rw_rect last_rect;
   bool last_hovered;
@@ -180,6 +217,7 @@ typedef struct rwi_box {
   /* RWI_SCROLL */
   int *scroll; /* RWI_SCROLL_* */
   rw_rect view;
+  int sticky; /* height at the top that is always covered */
   bool fit_content, follow_end;
   bool guessed; /* some of the content is shown for the first time: rw_lazy_begin */
   int shift;    /* how much higher than expected it is, above the visible area */
@@ -211,7 +249,9 @@ typedef enum rwi_event_type {
   RWI_EV_SELECT,
   RWI_EV_DRAG_OVER,
   RWI_EV_DRAG_LEAVE,
-  RWI_EV_DRAG_DROP
+  RWI_EV_DRAG_DROP,
+  RWI_EV_CLOSE,
+  RWI_EV_FILES
 } rwi_event_type;
 
 typedef struct rwi_event {
@@ -224,13 +264,14 @@ typedef struct rwi_event {
   uint8_t button; /* DOWN, UP: rw_mouse_button */
   unsigned mods;
   char text[32];
-  char *long_text; /* COMPOSE, DRAG_DROP: owned */
-  size_t size;     /* DRAG_DROP: of that */
+  char *long_text; /* COMPOSE, DRAG_DROP, FILES: owned */
+  size_t size;     /* DRAG_DROP, FILES: of that */
 } rwi_event;
 
 /* What the current event means to the view. Valid during the first pass after the event. */
 typedef struct rwi_pulse {
-  rw_id pressed, clicked, let_go, context, dropped;
+  rw_id pressed, clicked, let_go, context, dropped, files;
+  bool close; /* the window */
   bool by_key;
   int key;
   unsigned mods; /* with `key` */
@@ -244,8 +285,21 @@ typedef struct rwi_pulse {
   int select_anchor, select_caret;
 } rwi_pulse;
 
-/* In front of the data of a CUSTOM, EFFECT or SCENE command, whose address is a multiple of
- * RWI_DATA_ALIGN. */
+/* A dialog that stands for another window, while its view runs; see window.c. */
+typedef struct rwi_inner {
+  bool on, closing, asked, quit; /* asked: by the view, whether it is closing */
+} rwi_inner;
+
+typedef struct rwi_files {
+  bool possible, open, requested; /* requested: the host has not seen it yet */
+  rw_id id;
+  rw_file_opts opts; /* strings are owned */
+  char *data;        /* names that end with 0 each */
+  size_t size;
+} rwi_files;
+
+/* In front of the data of an EFFECT command, a CUSTOM one and those like it, whose address is a
+ * multiple of RWI_DATA_ALIGN. */
 typedef struct rwi_custom {
   union {
     rw_paint_fn paint;
@@ -253,6 +307,32 @@ typedef struct rwi_custom {
   } what;
   size_t size;
 } rwi_custom;
+
+typedef struct rwi_image_part {
+  rw_image image;
+  rw_rect src;
+  rw_color tint;
+} rwi_image_part;
+
+/* Followed by the points and the parts of the path. */
+typedef struct rwi_drawn_path {
+  rw_brush brush;
+  rw_pen pen; /* no width: filled */
+  int point_count, part_count;
+  bool crisp, even_odd;
+} rwi_drawn_path;
+
+/* Pixels of a surface that have a version of their own, in each direction. No other block of any
+ * surface has the same version, except where nothing has changed. */
+#define RWI_BLOCK 64
+static inline int rwi_blocks(int pixels) { return (pixels + RWI_BLOCK - 1) / RWI_BLOCK; }
+
+/* Part of a surface, as large as the clip of the command. The surface and not its pixels, which can
+ * move until it is painted. */
+typedef struct rwi_tile {
+  const rw_surface *surface;
+  uint64_t version, opacity; /* 0..255 */
+} rwi_tile;
 
 /* What an effect has made of the picture below it. */
 typedef struct rwi_result {
@@ -264,7 +344,10 @@ typedef struct rwi_result {
 /* effect.c is only reached through this table, which only rw_draw_effect refers to: the linker
  * leaves all of it out of apps that have no effects. */
 typedef struct rwi_effects {
-  void (*paint)(rw_ui *ui, const rw_canvas *cv, int index); /* a command, by its place in `order` */
+  /* A command, by its place in `order`. */
+  void (*paint)(rw_ui *ui, const rw_canvas *cv, int index);
+  /* The same without painting it; valid until the next call. */
+  const rwi_result *(*result)(rw_ui *ui, int index);
   void (*sweep)(rw_ui *ui);                                 /* the picture has changed */
   void (*free)(rw_ui *ui);
 } rwi_effects;
@@ -275,7 +358,7 @@ typedef struct rwi_scene {
   struct rw_gl *gl;
   rw_ui *ui;
   uint64_t version;
-  uint64_t color; /* white with the opacity */
+  uint64_t opacity; /* 0..255 */
 } rwi_scene;
 
 /* ---- Motion ---- */
@@ -342,7 +425,9 @@ struct rw_ui {
 
   /* Configuration */
   rw_theme theme;
-  const rw_font *font;
+  const rw_font *font;              /* the current one, never NULL */
+  rw_font *own_font;                /* the built-in one, if it is needed */
+  RWI_ARRAY(const rw_font *) fonts; /* to go back to */
   rw_clipboard clipboard;
   char *clip_text;
   void (*wake)(void *ctx);
@@ -353,6 +438,7 @@ struct rw_ui {
   rwi_pulse in;
   int mx, my;
   bool has_pointer, down, touch, dragging;
+  bool pointer_rests; /* the keyboard is used: what is below the pointer does not count */
   bool strayed;   /* too far from where it was pressed for a click */
   uint8_t button; /* the one that is or was down */
   int press_x, press_y;
@@ -381,6 +467,8 @@ struct rw_ui {
   unsigned focus_flags;
   bool focus_ring, focus_reveal, focus_next;
   rw_id focus_wanted; /* gets the focus when it is seen */
+  rw_id form;         /* that is being built, or 0; see form.c */
+  const char *next_error; /* of the next field, or NULL */
   rw_cursor cursor;
   rw_rect caret; /* logical pixels */
 
@@ -421,13 +509,26 @@ struct rw_ui {
 
   bool built, invalid, ran, quit;
 
+  /* The window, and others; see window.c */
+  char *title; /* NULL = never said */
+  const rw_image *icon;
+  bool fullscreen, fullscreen_wanted;
+  bool close_asked; /* the view decides about it */
+  bool blocked;     /* a modal window is open */
+  bool has_windows; /* the shell can open more */
+  uint32_t handled; /* events that the view has run for */
+  uint32_t window_number;
+  RWI_ARRAY(struct rwi_window) windows;
+  rwi_inner inner;
+  rwi_files files;
+
   /* Painting; see paint.c */
   uint64_t *cells, *shown; /* hashes of the picture, and of what has been painted */
   int cell_cols, cell_rows;
   uint64_t picture; /* hash over all cells */
   bool resized;     /* since the last update */
   bool shown_valid;
-  const uint32_t *target; /* buffer of the last paint */
+  const void *target; /* what the last picture has been painted into */
   int target_stride;
   rw_pixel_format target_format;
   RWI_ARRAY(rw_rect) dirty;
@@ -439,11 +540,7 @@ struct rw_ui {
   bool gpu_wanted;
   struct rwi_gpu *gpu;
 
-  /* OpenGL scenes; see src/gpu/display.h */
-  const struct rwi_display_functions *display_functions; /* NULL if there has never been one */
-  bool holes;       /* the GPU puts them below the picture, which has to leave holes for them */
-  void *gl_display; /* that they have to use, or NULL */
-  uint64_t scenes;  /* hash of their versions */
+  void *gl_display; /* that OpenGL scenes have to use, or NULL; see src/gpu/display.h */
 
   /* Current pass */
   uint32_t pass;
@@ -470,6 +567,9 @@ struct rw_ui {
   RWI_ARRAY(rwi_hit) hits;
   RWI_ARRAY(rwi_region) regions;
   RWI_ARRAY(rwi_tab_stop) tab_stops;
+  RWI_ARRAY(rwi_group) groups;
+  RWI_ARRAY(rwi_option) options;
+  int group; /* the one that is being built, or -1 */
   RWI_ARRAY(rw_id) ids;
   RWI_ARRAY(rw_rect) clips;
   RWI_ARRAY(int) opacities;
@@ -516,6 +616,15 @@ void rwi_remember(rw_ui *ui, int *slot, int value);
 void rwi_drop_stale_states(rw_ui *ui);
 void rwi_free_states(rw_ui *ui);
 
+/* ---- window.c ---- */
+
+/* Is the event of no interest because the window has to wait for another one? */
+bool rwi_is_blocked(const rw_ui *ui, const rwi_event *e);
+bool rwi_files_chosen(rw_ui *ui, rwi_event *e);
+/* Forgets windows that the view does not want any more. */
+void rwi_windows_sweep(rw_ui *ui);
+void rwi_windows_free(rw_ui *ui);
+
 /* ---- input.c ---- */
 rwi_event *rwi_push_event(rw_ui *ui, rwi_event_type type, int x, int y);
 bool rwi_interpret(rw_ui *ui, rwi_event *e); /* false: cannot affect the view */
@@ -527,6 +636,22 @@ int rwi_layer_at(const rw_ui *ui, int x, int y);
 /* Scrolling without events: after a finger has let go, and near an edge while dragging. */
 bool rwi_glides(const rw_ui *ui);
 void rwi_glide(rw_ui *ui);
+
+/* ---- interact.c ---- */
+/* Makes the widget reachable with Tab. True if it has just been reached that way. */
+bool rwi_focus_stop(rw_ui *ui, rw_id id, unsigned flags, rw_interaction *it);
+
+/* ---- options.c ---- */
+void rwi_group_begin(rw_ui *ui, rw_id id, int columns, bool popup, bool beside);
+void rwi_group_end(rw_ui *ui);
+void rwi_option_add(rw_ui *ui, rw_id id, rw_rect r, unsigned flags, rw_interaction *it);
+int rwi_options_so_far(rw_ui *ui); /* in the current group */
+void rwi_options_skip_to(rw_ui *ui, int count);
+int rwi_row_to_reveal(rw_ui *ui, int count);
+bool rwi_options_key(rw_ui *ui, int key, unsigned mods); /* true if it was for them */
+void rwi_option_pressed(rw_ui *ui, rw_id id);
+void rwi_option_hot(rw_ui *ui, rw_id id);
+void rwi_options_fresh(rw_ui *ui, rw_id popup); /* called when it opens */
 
 /* ---- motion.c ---- */
 void rwi_hot_changes(rw_ui *ui, rw_id next); /* called just before */
@@ -567,29 +692,67 @@ void rwi_open_float(rw_ui *ui, int layer, rw_id id, int x, int y, int w);
 void rwi_close(rw_ui *ui, rwi_kind kind);
 
 /* ---- draw.c ---- */
-/* One line whose width is known, plain or with a font of its own. */
-void rwi_draw_text(rw_ui *ui, int x, int y, int w, rw_color color, const char *text, size_t len);
-void rwi_draw_text_styled(rw_ui *ui, int x, int y, int w, rw_color color, const rw_font *font,
-                          bool bold, const char *text, size_t len);
+/* Part of a line of text: the bytes from `from` to `to`, whose color is the same, in the context of
+ * those from `start` to `end`, which decides about their shapes. */
+typedef struct rwi_run {
+  const rw_font *font;
+  int start, end, from, to;
+  int x, w; /* of the context, in 1/64 */
+  rwi_direction direction;
+} rwi_run;
+void rwi_draw_run(rw_ui *ui, int x, int y, rw_color color, const char *text, const rwi_run *run);
+
+/* What the data of a RWI_CMD_TEXT begins with; the text follows. */
+typedef struct rwi_text_cmd {
+  const rw_font *font;
+  int x; /* 1/64, from rect.x */
+  int from, to;
+  int direction;
+} rwi_text_cmd;
 
 /* ---- overlay.c ---- */
 void rwi_toast_draw(rw_ui *ui);
 
 /* ---- draw.c ---- */
-/* `paint` gets a rwi_scene. */
-void rwi_draw_scene(rw_ui *ui, rw_rect r, rw_paint_fn paint, struct rw_gl *gl, uint64_t version);
+/* For the types that are like RWI_CMD_CUSTOM. */
+void rwi_draw_custom(rw_ui *ui, rwi_cmd_type type, rw_rect r, rw_paint_fn paint, const void *data,
+                     size_t size);
 
 /* ---- paint.c ---- */
-/* Whether the GPU puts it below the picture. It only does that with what is opaque: then it is
- * right in any order, whatever else there is. */
-static inline bool rwi_is_hole(const rw_ui *ui, const rwi_cmd *c) {
-  return ui->holes && c->type == RWI_CMD_SCENE && c->color >> 24 == 255u;
-}
 /* Takes note of the recorded commands. Returns whether the picture differs from the last one. */
 bool rwi_picture_changed(rw_ui *ui);
 /* Logical to physical pixels, inside the window. */
 rw_rect rwi_physical(const rw_ui *ui, rw_rect r);
 /* Paints the background and the first `count` commands of `order` into the clip of the canvas. */
 void rwi_paint_commands(rw_ui *ui, rw_canvas cv, int count);
+/* One that is not an effect. The clip of the canvas is that of the command. */
+void rwi_paint_command(const rw_ui *ui, rw_canvas cv, const rwi_cmd *c);
+/* For a picture that is kept somewhere else than in memory, at `target`: what is to be painted
+ * there, and that it has been. */
+int rwi_damage(rw_ui *ui, const void *target, const rw_rect **dirty);
+void rwi_painted(rw_ui *ui, rw_rect r);
+
+/* ---- canvas.c ---- */
+/* The straight pieces of a line, as many as there are steps across. */
+typedef struct rwi_line_walk {
+  bool steep;
+  int from, side, along, across, n, d, thickness;
+  int i, first, at;
+} rwi_line_walk;
+rwi_line_walk rwi_line_begin(int x0, int y0, int x1, int y1, int thickness);
+bool rwi_line_next(rwi_line_walk *w, rw_rect *piece);
+
+/* ---- path.c, fill.c ---- */
+/* The shape of a stroke, to be freed. */
+void rwi_stroke_outline(const rw_path *p, rw_pen pen, rw_path *out);
+/* How much of the pixels in `clip` is inside, 0..255, in up to RWI_BAND rows at a time from the
+ * top. `done` gets `clip.w` bytes for each row; rows without anything are left out. */
+#define RWI_BAND 8
+typedef void (*rwi_band_fn)(void *ctx, int y, int rows, const uint8_t *cover);
+void rwi_path_cover(const rw_path *p, int scale, rw_rect clip, rwi_band_fn done, void *ctx);
+
+/* ---- draw.c ---- */
+/* The path of a shape, which is part of the data. */
+rw_path rwi_shape_path(const rwi_drawn_path *s);
 
 #endif /* RWI_INTERNAL_H */

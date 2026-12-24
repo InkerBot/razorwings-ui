@@ -57,8 +57,7 @@ static rw_rect cells_of(const rw_ui *ui, rw_rect r) {
   return (rw_rect){x0, y0, x1 - x0 + 1, y1 - y0 + 1};
 }
 
-/* An effect also depends on what is below and around it: that is what its cells have so far, and
- * scenes that the GPU shows, which are not in there. */
+/* An effect also depends on what is below and around it: that is what its cells have so far. */
 static uint64_t hash_effect(const rw_ui *ui, int index, uint64_t h) {
   const rwi_cmd *c = &ui->cmds.at[ui->order.at[index]];
   const int size[3] = {ui->px_w, ui->px_h, ui->scale};
@@ -70,17 +69,11 @@ static uint64_t hash_effect(const rw_ui *ui, int index, uint64_t h) {
   h = rwi_hash64(h, size, sizeof(size));
   for (int y = r.y; y < r.y + r.h; ++y)
     h = rwi_hash64(h, ui->cells + y * ui->cell_cols + r.x, (size_t)r.w * sizeof(*ui->cells));
-  for (int i = 0; i < index && ui->holes; ++i) {
-    const rwi_cmd *below = &ui->cmds.at[ui->order.at[i]];
-    rw_rect both = rw_intersect(cells_of(ui, below->clip), r);
-    if (rwi_is_hole(ui, below) && both.w > 0 && both.h > 0)
-      h = rwi_hash64(h, &below->key, sizeof(below->key));
-  }
   return h;
 }
 
 bool rwi_picture_changed(rw_ui *ui) {
-  uint64_t before = ui->picture, scenes = 0u, base;
+  uint64_t before = ui->picture, base;
   int n;
 
   resize_cells(ui);
@@ -96,8 +89,6 @@ bool rwi_picture_changed(rw_ui *ui) {
     uint64_t h = hash_cmd(ui, c);
     if (c->type == RWI_CMD_EFFECT)
       h = c->key = hash_effect(ui, i, h);
-    else if (c->type == RWI_CMD_SCENE)
-      scenes = rwi_hash64(scenes, &c->key, sizeof(c->key));
     for (int y = r.y; y < r.y + r.h; ++y) {
       uint64_t *row = ui->cells + y * ui->cell_cols;
       for (int x = r.x; x < r.x + r.w; ++x)
@@ -105,9 +96,8 @@ bool rwi_picture_changed(rw_ui *ui) {
     }
   }
   ui->picture = rwi_hash64(0u, ui->cells, (size_t)n * sizeof(*ui->cells));
-  if (ui->picture == before && ui->scenes == scenes)
+  if (ui->picture == before)
     return false;
-  ui->scenes = scenes;
   if (ui->effects)
     ui->effects->sweep(ui);
   return true;
@@ -207,7 +197,8 @@ static void mark_shown(rw_ui *ui, rw_rect r) {
 
 /* ---- Painting ---- */
 
-static void paint_cmd(rw_canvas canvas, const rwi_cmd *c, const char *data) {
+void rwi_paint_command(const rw_ui *ui, rw_canvas canvas, const rwi_cmd *c) {
+  const char *data = ui->data.at;
   rw_canvas *cv = &canvas; /* a copy: what is changed for one command must not affect others */
   switch ((rwi_cmd_type)c->type) {
   case RWI_CMD_RECT:
@@ -219,9 +210,13 @@ static void paint_cmd(rw_canvas canvas, const rwi_cmd *c, const char *data) {
   case RWI_CMD_LINE:
     rw_canvas_line(cv, c->rect.x, c->rect.y, c->rect.w, c->rect.h, c->radius, c->color);
     break;
-  case RWI_CMD_TEXT:
-    rw_canvas_text(cv, c->rect.x, c->rect.y, data + c->data, c->data_len, c->size, c->color);
+  case RWI_CMD_TEXT: {
+    rwi_text_cmd t;
+    memcpy(&t, data + c->data, sizeof(t));
+    rwi_canvas_text(cv, t.font, c->rect.x * RWI_ONE + t.x, c->rect.y, data + c->data + sizeof(t),
+                    c->data_len - sizeof(t), (rwi_direction)t.direction, t.from, t.to, c->color);
     break;
+  }
   case RWI_CMD_ICON: {
     rw_icon icon;
     memcpy(&icon, data + c->data, sizeof(icon));
@@ -234,6 +229,9 @@ static void paint_cmd(rw_canvas canvas, const rwi_cmd *c, const char *data) {
     rw_canvas_image(cv, c->rect, &image);
     break;
   }
+  case RWI_CMD_IMAGE_PART:
+  case RWI_CMD_SHAPE:
+  case RWI_CMD_SURFACE:
   case RWI_CMD_SCENE:
   case RWI_CMD_CUSTOM: {
     rwi_custom custom;
@@ -245,16 +243,8 @@ static void paint_cmd(rw_canvas canvas, const rwi_cmd *c, const char *data) {
     custom.what.paint(cv, c->rect, custom.size > 0u ? data + c->data + sizeof(custom) : NULL);
     break;
   }
-  case RWI_CMD_EFFECT: /* see below */
+  case RWI_CMD_EFFECT: /* see rwi_paint_commands */
     break;
-  }
-}
-
-/* Something will be put below the picture here. What comes later still covers it. */
-static void leave_hole(const rw_canvas *cv) {
-  for (int y = cv->clip_y0, x0, x1; y < cv->clip_y1; ++y) {
-    uint32_t *row = rw_canvas_row(cv, y, &x0, &x1);
-    memset(row + x0, 0, (size_t)(x1 - x0) * sizeof(*row));
   }
 }
 
@@ -271,10 +261,8 @@ void rwi_paint_commands(rw_ui *ui, rw_canvas cv, int count) {
       continue;
     if (c->type == RWI_CMD_EFFECT)
       ui->effects->paint(ui, &cv, i);
-    else if (rwi_is_hole(ui, c))
-      leave_hole(&cv);
     else
-      paint_cmd(cv, c, ui->data.at);
+      rwi_paint_command(ui, cv, c);
   }
 }
 
@@ -294,7 +282,7 @@ void rw_ui_paint_rect(rw_ui *ui, uint32_t *pixels, int stride, rw_pixel_format f
   mark_shown(ui, r);
 }
 
-static void remember_target(rw_ui *ui, const uint32_t *pixels, int stride, rw_pixel_format format) {
+static void remember_target(rw_ui *ui, const void *pixels, int stride, rw_pixel_format format) {
   ui->target = pixels;
   ui->target_stride = stride;
   ui->target_format = format;
@@ -304,6 +292,15 @@ void rw_ui_paint(rw_ui *ui, uint32_t *pixels, int stride, rw_pixel_format format
   remember_target(ui, pixels, stride, format);
   rw_ui_paint_rect(ui, pixels, stride, format, whole(ui));
 }
+
+int rwi_damage(rw_ui *ui, const void *target, const rw_rect **dirty) {
+  if (ui->target != target)
+    ui->shown_valid = false;
+  remember_target(ui, target, 0, RW_PIXEL_RGBA);
+  return rw_ui_damage_rects(ui, dirty);
+}
+
+void rwi_painted(rw_ui *ui, rw_rect r) { mark_shown(ui, r); }
 
 int rw_ui_repaint(rw_ui *ui, uint32_t *pixels, int stride, rw_pixel_format format,
                   const rw_rect **dirty) {

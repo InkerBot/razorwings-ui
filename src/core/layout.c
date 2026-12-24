@@ -360,8 +360,8 @@ int rw_avail_width(rw_ui *ui) { return rw_layout_width(ui, RW_FILL); }
 /* ---- Containers ---- */
 
 rwi_outside rwi_save_outside(const rw_ui *ui) {
-  return (rwi_outside){ui->clip,    ui->layer,     ui->opacity,     ui->popup_depth,
-                       ui->last_id, ui->last_rect, ui->last_hovered};
+  return (rwi_outside){ui->clip,  ui->layer,   ui->opacity,   ui->popup_depth,
+                       ui->group, ui->last_id, ui->last_rect, ui->last_hovered};
 }
 
 void rwi_restore_outside(rw_ui *ui, const rwi_outside *o) {
@@ -369,6 +369,7 @@ void rwi_restore_outside(rw_ui *ui, const rwi_outside *o) {
   ui->layer = o->layer;
   ui->opacity = o->opacity;
   ui->popup_depth = o->popup_depth;
+  ui->group = o->group;
   ui->last_id = o->last_id;
   ui->last_rect = o->last_rect;
   ui->last_hovered = o->last_hovered;

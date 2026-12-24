@@ -56,5 +56,5 @@ static const rw_app app = {.title = "RazorWings 中文示例",
                            .height = 440,
                            .view = view,
                            .user = &state,
-                           .font = &ui_font};
+                           .font = {.data = &ui_font}};
 RW_MAIN(app)

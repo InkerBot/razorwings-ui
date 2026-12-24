@@ -1,8 +1,6 @@
-/* Cards, list items, collapsible sections and tables. */
+/* Cards, list items, collapsible sections and panes. */
 #include "common.h"
 
-#include <stdarg.h>
-#include <stdio.h>
 #include <string.h>
 
 /* ---- Cards ---- */
@@ -57,7 +55,8 @@ bool rw_item(rw_ui *ui, const char *title, const char *detail, rw_tone tone, boo
   rw_id id = rw_make_id(ui, title);
   size_t title_len = rw_label_len(title), detail_len = detail ? strlen(detail) : 0u;
   bool stacked = detail && rw_layout_width(ui, RW_FILL) < 420;
-  rw_rect r = rw_layout(ui, RW_FILL, stacked ? 44 : 26);
+  const int line = rw_get_line_h(ui);
+  rw_rect r = rw_layout(ui, RW_FILL, rw_get_text_h(ui) + 10 + (stacked ? line : 0));
   rw_interaction it = rw_interact(ui, id, r, RW_FOCUSABLE);
   int w = r.w - 32;
   rw_color detail_color = tone == RW_TONE_NEUTRAL ? t->text_dim : t->tone[tone].fg;
@@ -68,7 +67,7 @@ bool rw_item(rw_ui *ui, const char *title, const char *detail, rw_tone tone, boo
   surface(ui, r, it, opts);
   if (stacked) {
     rw_draw_text_fit(ui, r.x + 10, r.y + 6, w, t->text, title, title_len);
-    rw_draw_text_fit(ui, r.x + 10, r.y + 24, w, detail_color, detail, detail_len);
+    rw_draw_text_fit(ui, r.x + 10, r.y + 6 + line, w, detail_color, detail, detail_len);
   } else if (detail) {
     int split = w * 2 / 5;
     rw_draw_text_fit(ui, r.x + 10, r.y + 6, split - 8, t->text, title, title_len);
@@ -83,7 +82,7 @@ bool rw_collapsible(rw_ui *ui, const char *label, bool open_by_default) {
   const rw_theme *t = rw_get_theme(ui);
   rw_id id = rw_make_id(ui, label);
   int *toggled = rw_state(ui, id);
-  rw_rect r = rw_layout(ui, RW_FILL, RWI_CONTROL_H);
+  rw_rect r = rw_layout(ui, RW_FILL, rw_get_control_h(ui));
   rw_interaction it = rw_interact(ui, id, r, RW_FOCUSABLE);
   const rw_color clear = t->surface_hover & 0xffffffu;
   float hot;
@@ -98,8 +97,8 @@ bool rw_collapsible(rw_ui *ui, const char *label, bool open_by_default) {
   if (hot > 0.0f)
     rw_draw_panel(ui, r, t->control_radius, rw_mix(clear, t->surface_hover, hot),
                   it.focus_ring ? t->text : 0u);
-  rw_draw_icon(ui, r.x + 5, r.y + 8, open ? &rw_icon_chevron_down : &rw_icon_chevron_right,
-               t->tone[RW_TONE_ACCENT].fg);
+  rw_draw_icon(ui, r.x + 5, r.y + (r.h - 8) / 2,
+               open ? &rw_icon_chevron_down : &rw_icon_chevron_right, t->tone[RW_TONE_ACCENT].fg);
   rwi_label(ui, r, 20, t->text, label);
   return open;
 }
@@ -157,88 +156,3 @@ bool rw_splitter(rw_ui *ui, const char *label, int *size, int min, int max) {
   rw_again(ui);
   return true;
 }
-
-/* ---- Tables ---- */
-
-#define CELL_PAD 8
-
-static void cell(rw_ui *ui, rw_table *t, rw_color color, const char *text) {
-  const rw_column *c;
-  size_t len = strlen(text);
-  int w, room, dx = 0;
-  if (t->col >= t->count)
-    return;
-  c = &t->columns[t->col];
-  w = c->width > 0 ? c->width : t->share;
-  room = rwi_maxi(w - 2 * CELL_PAD, 0);
-  if (c->align_right)
-    dx = rwi_maxi(room - rwi_text_w(ui, text, len), 0);
-  rw_draw_text_fit(ui, t->x + CELL_PAD + dx, t->rect.y + (t->rect.h - RW_TEXT_H) / 2, room - dx,
-                   color, text, len);
-  t->x += w;
-  ++t->col;
-}
-
-static void next_row(rw_ui *ui, rw_table *t) {
-  t->rect = rw_layout(ui, RW_FILL, RW_TABLE_ROW_H);
-  t->x = t->rect.x;
-  t->col = 0;
-}
-
-rw_table rw_table_begin(rw_ui *ui, const rw_column *columns, int count) {
-  const rw_theme *theme = rw_get_theme(ui);
-  rw_box_opts plain = {0};
-  rw_table t = {0};
-  int fixed = 0, sharing = 0;
-
-  rw_box_begin(ui, plain);
-  t.columns = columns;
-  t.count = count;
-  for (int i = 0; i < count; ++i) {
-    fixed += columns[i].width;
-    sharing += columns[i].width <= 0;
-  }
-  next_row(ui, &t);
-  t.share = sharing ? rwi_maxi(t.rect.w - fixed, 0) / sharing : 0;
-  for (int i = 0; i < count; ++i)
-    cell(ui, &t, theme->text_muted, columns[i].title);
-  rw_draw_rect(ui, (rw_rect){t.rect.x, t.rect.y + t.rect.h - 1, t.rect.w, 1}, theme->border);
-  return t;
-}
-
-bool rw_table_row(rw_ui *ui, rw_table *t, bool selected) {
-  const rw_theme *theme = rw_get_theme(ui);
-  rw_id id = rw_make_id(ui, "row");
-  rw_interaction it;
-  float hot;
-  next_row(ui, t);
-  it = rw_interact(ui, id, t->rect, 0u);
-  hot = rw_hover_fade(ui);
-  if (selected || hot > 0.0f || (t->row & 1))
-    rw_draw_panel(ui, t->rect, 3,
-                  selected ? theme->surface_selected
-                           : rw_mix(t->row & 1 ? theme->surface : theme->surface_hover & 0xffffffu,
-                                    theme->surface_hover, hot),
-                  0u);
-  ++t->row;
-  return it.clicked;
-}
-
-void rw_table_cell(rw_ui *ui, rw_table *t, const char *text) {
-  cell(ui, t, rw_get_theme(ui)->text_dim, text);
-}
-
-void rw_table_cell_tone(rw_ui *ui, rw_table *t, rw_tone tone, const char *text) {
-  cell(ui, t, rw_get_theme(ui)->tone[tone].fg, text);
-}
-
-void rw_table_cellf(rw_ui *ui, rw_table *t, const char *fmt, ...) {
-  char buf[256];
-  va_list args;
-  va_start(args, fmt);
-  (void)vsnprintf(buf, sizeof(buf), fmt, args);
-  va_end(args);
-  rw_table_cell(ui, t, buf);
-}
-
-void rw_table_end(rw_ui *ui) { rw_box_end(ui); }

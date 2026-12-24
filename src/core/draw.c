@@ -155,15 +155,21 @@ static void *record_data(rw_ui *ui, rwi_cmd_type type, rw_rect r, rwi_custom cus
   return ui->data.at + start + sizeof(custom);
 }
 
-static void *record_custom(rw_ui *ui, rw_rect r, rw_paint_fn paint, size_t size) {
+static void *record_custom(rw_ui *ui, rwi_cmd_type type, rw_rect r, rw_paint_fn paint,
+                           size_t size) {
   rwi_custom custom = {{paint}, size};
-  return record_data(ui, RWI_CMD_CUSTOM, r, custom);
+  return record_data(ui, type, r, custom);
+}
+
+void rwi_draw_custom(rw_ui *ui, rwi_cmd_type type, rw_rect r, rw_paint_fn paint, const void *data,
+                     size_t size) {
+  void *copy = record_custom(ui, type, r, paint, size);
+  if (copy && size > 0u)
+    memcpy(copy, data, size);
 }
 
 void rw_draw_custom(rw_ui *ui, rw_rect r, rw_paint_fn paint, const void *data, size_t size) {
-  void *copy = record_custom(ui, r, paint, size);
-  if (copy && size > 0u)
-    memcpy(copy, data, size);
+  rwi_draw_custom(ui, RWI_CMD_CUSTOM, r, paint, data, size);
 }
 
 void rw_draw_effect(rw_ui *ui, rw_rect r, const rw_effect *effect, const void *data, size_t size) {
@@ -174,31 +180,13 @@ void rw_draw_effect(rw_ui *ui, rw_rect r, const rw_effect *effect, const void *d
     memcpy(copy, data, size);
 }
 
-void rwi_draw_scene(rw_ui *ui, rw_rect r, rw_paint_fn paint, struct rw_gl *gl, uint64_t version) {
-  rwi_custom custom = {{paint}, sizeof(rwi_scene)};
-  /* Where the GPU shows it, nothing has to be painted again when it changes. */
-  rwi_scene s = {gl, ui, ui->holes && ui->opacity == RWI_OPAQUE ? 0u : version,
-                 faded(ui, 0xffffffffu)};
-  void *copy = record_data(ui, RWI_CMD_SCENE, r, custom);
-  if (copy) {
-    memcpy(copy, &s, sizeof(s));
-    ui->cmds.at[ui->cmds.count - 1].key = version;
-  }
-}
-
-typedef struct image_part {
-  rw_image image;
-  rw_rect src;
-  rw_color tint;
-} image_part;
-
 static void paint_image_part(rw_canvas *cv, rw_rect r, const void *data) {
-  const image_part *p = data;
+  const rwi_image_part *p = data;
   rw_canvas_image_part(cv, r, &p->image, p->src, p->tint);
 }
 
 void rw_draw_image_part(rw_ui *ui, rw_rect r, const rw_image *image, rw_rect src, rw_color tint) {
-  image_part p;
+  rwi_image_part p;
   memset(&p, 0, sizeof(p)); /* the padding is compared as well */
   p.image.pixels = image->pixels;
   p.image.w = image->w;
@@ -206,31 +194,28 @@ void rw_draw_image_part(rw_ui *ui, rw_rect r, const rw_image *image, rw_rect src
   p.image.version = image->version;
   p.src = src;
   p.tint = effective(ui, tint);
-  rw_draw_custom(ui, r, paint_image_part, &p, sizeof(p));
+  rwi_draw_custom(ui, RWI_CMD_IMAGE_PART, r, paint_image_part, &p, sizeof(p));
 }
 
 /* ---- Shapes ---- */
 
-/* Followed by the points and the parts of the path. */
-typedef struct shape {
-  rw_brush brush;
-  rw_pen pen; /* no width: filled */
-  int point_count, part_count;
-  bool crisp, even_odd;
-} shape;
-
-static void paint_shape(rw_canvas *cv, rw_rect r, const void *data) {
-  const shape *s = data;
+rw_path rwi_shape_path(const rwi_drawn_path *s) {
   const char *points = (const char *)(s + 1),
              *parts = points + (size_t)s->point_count * sizeof(rw_point);
   rw_path p = {0};
-  (void)r;
   p.crisp = s->crisp;
   p.even_odd = s->even_odd;
   p.points = (rw_point *)(uintptr_t)points; /* only read */
   p.parts = (int *)(uintptr_t)parts;
   p.point_count = s->point_count;
   p.part_count = s->part_count;
+  return p;
+}
+
+static void paint_shape(rw_canvas *cv, rw_rect r, const void *data) {
+  const rwi_drawn_path *s = data;
+  const rw_path p = rwi_shape_path(s);
+  (void)r;
   if (s->pen.width > 0.0f)
     rw_canvas_stroke(cv, &p, s->pen, s->brush);
   else
@@ -240,10 +225,11 @@ static void paint_shape(rw_canvas *cv, rw_rect r, const void *data) {
 static void record_shape(rw_ui *ui, const rw_path *p, const rw_pen *pen, const rw_brush *brush) {
   size_t points = (size_t)p->point_count * sizeof(*p->points);
   size_t parts = (size_t)p->part_count * sizeof(*p->parts);
-  shape *s = p->point_count > 0
-                 ? record_custom(ui, rw_path_bounds(p, pen ? pen->width / 2.0f : 0.0f), paint_shape,
-                                 sizeof(*s) + points + parts)
-                 : NULL;
+  rwi_drawn_path *s =
+      p->point_count > 0
+          ? record_custom(ui, RWI_CMD_SHAPE, rw_path_bounds(p, pen ? pen->width / 2.0f : 0.0f),
+                          paint_shape, sizeof(*s) + points + parts)
+          : NULL;
   if (!s)
     return;
   memset(s, 0, sizeof(*s));
@@ -277,95 +263,93 @@ void rw_draw_stroke(rw_ui *ui, const rw_path *path, rw_pen pen, rw_brush brush) 
 
 /* ---- Text ---- */
 
-/* Accents reach above the line and shadows below it. */
-static bool line_visible(const rw_ui *ui, int y, int size) {
-  return y - 8 * size < ui->clip.y + ui->clip.h && y + (RW_LINE_H + 2) * size > ui->clip.y;
+/* Letters can reach beyond their line. */
+static rw_rect extent_of(const rw_font *font, rw_rect r) {
+  const int h = font->text_h / 2;
+  return rw_inset(r, -h, -h);
+}
+
+static bool line_visible(const rw_ui *ui, int y) {
+  const int h = ui->font->text_h / 2;
+  return y - h < ui->clip.y + ui->clip.h && y + ui->font->line_h + h > ui->clip.y;
+}
+
+void rwi_draw_run(rw_ui *ui, int x, int y, rw_color color, const char *text, const rwi_run *run) {
+  const int left = x + (run->x >> 6), len = run->end - run->start;
+  const rw_rect r = {left, y, rwi_round_up((run->x & (RWI_ONE - 1)) + run->w), run->font->line_h};
+  rwi_text_cmd head;
+  rwi_cmd *c =
+      run->from < run->to ? record(ui, RWI_CMD_TEXT, r, extent_of(run->font, r), color) : NULL;
+  if (!c)
+    return;
+  memset(&head, 0, sizeof(head));
+  head.font = run->font;
+  head.x = run->x & (RWI_ONE - 1);
+  head.from = run->from - run->start;
+  head.to = run->to - run->start;
+  head.direction = (int)run->direction;
+  RWI_RESERVE(ui->data, (int)sizeof(head) + len);
+  memcpy(ui->data.at + ui->data.count, &head, sizeof(head));
+  memcpy(ui->data.at + ui->data.count + sizeof(head), text + run->start, (size_t)len);
+  c->data = (uint32_t)ui->data.count;
+  c->data_len = (uint32_t)((int)sizeof(head) + len);
+  ui->data.count += (int)c->data_len;
 }
 
 /* `w` is the width of the text. */
-static void draw_line(rw_ui *ui, int x, int y, int w, int size, rw_color color, const char *text,
-                      size_t len) {
-  rw_rect r = {x, y, w, RW_LINE_H * size};
-  rw_rect extent = {x - 4 * size, y - 8 * size, w + 8 * size, (RW_LINE_H + 10) * size};
-  rwi_cmd *c = len > 0u ? record(ui, RWI_CMD_TEXT, r, extent, color) : NULL;
-  if (c) {
-    c->size = (uint8_t)size;
-    attach(ui, c, text, len);
-  }
-}
-
-void rwi_draw_text(rw_ui *ui, int x, int y, int w, rw_color color, const char *text, size_t len) {
-  draw_line(ui, x, y, w, 1, color, text, len);
-}
-
-/* Text with a font of its own, followed by its characters. */
-typedef struct styled {
-  const rw_font *font;
-  int x, y;
-  size_t len;
-  rw_color color;
-  bool bold;
-} styled;
-
-static void paint_styled(rw_canvas *cv, rw_rect r, const void *data) {
-  const styled *s = data;
-  rw_font font = *s->font;
-  rw_canvas own = *cv;
-  (void)r;
-  font.bold = font.bold || s->bold;
-  own.font = &font;
-  rw_canvas_text(&own, s->x, s->y, (const char *)(s + 1), s->len, 1, s->color);
-}
-
-void rwi_draw_text_styled(rw_ui *ui, int x, int y, int w, rw_color color, const rw_font *font,
-                          bool bold, const char *text, size_t len) {
-  rw_rect extent = {x - 4, y - 8, w + 8, RW_LINE_H + 10};
-  styled *s = len > 0u ? record_custom(ui, extent, paint_styled, sizeof(*s) + len) : NULL;
-  if (!s)
-    return;
-  memset(s, 0, sizeof(*s));
-  s->font = font;
-  s->x = x;
-  s->y = y;
-  s->len = len;
-  s->color = effective(ui, color);
-  s->bold = bold;
-  memcpy(s + 1, text, len);
+static void draw_line(rw_ui *ui, int x, int y, int w, rw_color color, const char *text, size_t len,
+                      bool rtl) {
+  const rwi_run run = {.font = ui->font,
+                       .direction = rtl ? RWI_RTL_PARAGRAPH : RWI_LTR_PARAGRAPH,
+                       .end = (int)len,
+                       .to = (int)len,
+                       .w = w * RWI_ONE};
+  rwi_draw_run(ui, x, y, color, text, &run);
 }
 
 void rw_draw_text(rw_ui *ui, int x, int y, rw_color color, const char *text, size_t len) {
-  if (line_visible(ui, y, 1))
-    draw_line(ui, x, y, rw_text_width(ui->font, text, len), 1, color, text, len);
+  if (line_visible(ui, y))
+    draw_line(ui, x, y, rw_text_width(ui->font, text, len), color, text, len,
+              rwi_bidi_base(text, len) == 1);
 }
 
 int rw_draw_text_fit(rw_ui *ui, int x, int y, int max_w, rw_color color, const char *text,
                      size_t len) {
   static const char dots[] = "...";
-  int w, dot, n;
+  const bool rtl = rwi_bidi_base(text, len) == 1;
+  int w, dot, dots_w, n;
   size_t fit = rw_text_fit(ui->font, text, len, max_w, &w);
 
   if (fit == len) {
-    draw_line(ui, x, y, w, 1, color, text, len);
+    draw_line(ui, x, y, w, color, text, len, rtl);
     return w;
   }
-  dot = rw_text_width(ui->font, dots, 1u);
+  dot = rwi_max(rw_text_width(ui->font, dots, 1u), 1);
   n = rwi_clamp(max_w / dot, 0, 3);
-  fit = rw_text_fit(ui->font, text, fit, max_w - 3 * dot, &w);
-  draw_line(ui, x, y, w, 1, color, text, fit);
-  draw_line(ui, x + w, y, n * dot, 1, color, dots, (size_t)n);
-  return w + n * dot;
+  dots_w = rw_text_width(ui->font, dots, (size_t)n);
+  fit = rw_text_fit(ui->font, text, fit, max_w - dots_w, &w);
+  draw_line(ui, rtl ? x + dots_w : x, y, w, color, text, fit, rtl);
+  draw_line(ui, rtl ? x : x + w, y, dots_w, color, dots, (size_t)n, false);
+  return w + dots_w;
 }
 
-int rw_draw_text_wrapped(rw_ui *ui, int x, int y, int max_w, int size, rw_color color,
-                         const char *text, size_t len) {
-  rw_wrap w = rw_wrap_make(ui->font, text, len, max_w / size);
+int rw_draw_text_wrapped(rw_ui *ui, int x, int y, int max_w, rw_color color, const char *text,
+                         size_t len) {
+  rw_wrap w = rw_wrap_make(ui->font, text, len, max_w);
   int top = y;
   while (rw_wrap_next(&w)) {
-    if (line_visible(ui, y, size))
-      draw_line(ui, x, y, w.width * size, size, color, w.line, w.len);
-    y += RW_LINE_H * size;
+    if (line_visible(ui, y))
+      draw_line(ui, w.rtl ? x + rwi_max(max_w - w.width, 0) : x, y, w.width, color, w.line, w.len,
+                w.rtl);
+    y += ui->font->line_h;
   }
-  return y - top - (RW_LINE_H - RW_TEXT_H) * size;
+  return y - top - (ui->font->line_h - ui->font->text_h);
+}
+
+int rw_get_text_h(const rw_ui *ui) { return ui->font->text_h; }
+int rw_get_line_h(const rw_ui *ui) { return ui->font->line_h; }
+int rw_get_control_h(const rw_ui *ui) {
+  return ui->theme.control_h > 0 ? ui->theme.control_h : ui->font->text_h + 8;
 }
 
 /* Width of the longest line, without wrapping. */
@@ -396,9 +380,9 @@ rw_size rw_measure_text(rw_ui *ui, const char *text, size_t len, int max_w) {
     size.h = rw_text_height(ui->font, text, len, max_w);
   } else {
     size.w = natural_width(ui->font, text, len);
-    size.h = RW_TEXT_H;
+    size.h = ui->font->text_h;
     for (size_t i = 0u; i < len; ++i)
-      size.h += text[i] == '\n' ? RW_LINE_H : 0;
+      size.h += text[i] == '\n' ? ui->font->line_h : 0;
   }
   if (m) {
     m->key = key;

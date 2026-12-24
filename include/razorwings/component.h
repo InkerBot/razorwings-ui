@@ -54,6 +54,12 @@ int rw_get_scale(const rw_ui *ui);
 /* False if nothing within `r` can be seen: the drawing can be skipped, but not rw_interact. */
 bool rw_visible(const rw_ui *ui, rw_rect r);
 
+/* The height of a line of text in the current font, the distance between two lines, and the height
+ * of buttons and fields that goes with it. */
+int rw_get_text_h(const rw_ui *ui);
+int rw_get_line_h(const rw_ui *ui);
+int rw_get_control_h(const rw_ui *ui);
+
 /* Size of text in the current font, wrapped to `max_w` unless that is 0. Remembers the results for
  * long texts, so that they cost little when the view runs again. */
 typedef struct rw_size {
@@ -83,7 +89,11 @@ enum {
   RW_ANY_BUTTON = 64,
   /* Tab, Enter, Space and what is a shortcut elsewhere are keys like any other while focused. Ctrl
    * and Tab still move the focus on. What a key types is not lost when the key is taken. */
-  RW_ALL_KEYS = 128
+  RW_ALL_KEYS = 128,
+  /* One of several that the arrow keys go through, see rw_options_begin; also with it: */
+  RW_OPTION = 256,
+  RW_CURRENT = 512, /* what is chosen so far, where the arrow keys start */
+  RW_OPENS = 1024   /* leads to a popup next to it: the right arrow key clicks as well */
 };
 
 typedef enum rw_mouse_button {
@@ -103,6 +113,8 @@ typedef struct rw_interaction {
   bool focused;
   bool focus_ring; /* focused by keyboard: make it visible */
   bool by_key;     /* `clicked` came from the keyboard */
+  bool marked;     /* with RW_OPTION: Enter would click it */
+  bool reached;    /* the arrow keys have just come here */
   int click_count; /* with `pressed`: 2 for a double click */
   bool moved;      /* while held and with `clicked`: too far for a mere click */
   rw_mouse_button button;
@@ -110,6 +122,28 @@ typedef struct rw_interaction {
   int mouse_x, mouse_y; /* can be outside: while held, or when the layout has just changed */
 } rw_interaction;
 rw_interaction rw_interact(rw_ui *ui, rw_id id, rw_rect r, unsigned flags);
+
+/* Options. All widgets with RW_OPTION between these two are a single stop for Tab; from there the
+ * arrow keys, Home, End, Page Up and Page Down go from one to the other, and Enter and Space click.
+ * They can be rows of a rw_list, one in each: those out of sight are reached as well. `columns` is
+ * 1 for a list, more if there are that many side by side, or RW_SIDEWAYS for a single row.
+ *   rw_options_begin(ui, id, 1);
+ *   for (int i = 0; i < count; ++i) {
+ *     rw_rect r = rw_layout(ui, RW_FILL, 24);
+ *     rw_interaction it = rw_interact(ui, rw_make_id(ui, names[i]), r,
+ *                                     RW_OPTION | (i == chosen ? RW_CURRENT : 0));
+ *     if (it.clicked) chosen = i;
+ *     ...
+ *   }
+ *   rw_options_end(ui);
+ * In a popup this is not needed. The options there get these keys from the focus of whatever opened
+ * it, even from a text field as far as it does not need them itself. */
+#define RW_SIDEWAYS (-1)
+rw_interaction rw_options_begin(rw_ui *ui, rw_id id, int columns);
+void rw_options_end(rw_ui *ui);
+/* The marked one, counted from 0, or -1; `id` can also be that of a popup. */
+int rw_options_marked(rw_ui *ui, rw_id id);
+void rw_options_mark(rw_ui *ui, rw_id id, int index);
 
 bool rw_has_focus(const rw_ui *ui, rw_id id);
 /* How long the pointer has been on the last widget, -1 if it is not. */
@@ -125,6 +159,9 @@ int rw_take_released_key(rw_ui *ui);
 void rw_mouse_pos(const rw_ui *ui, int *x, int *y);
 /* Scrolls the enclosing scroll region so that `r` is visible. */
 void rw_reveal(rw_ui *ui, rw_rect r);
+/* At the beginning of a scroll region: space for something that always stays at its top, such as
+ * the titles of a table. Clip what follows, so that it does not get there. */
+rw_rect rw_sticky(rw_ui *ui, int height);
 /* Runs the view once more before painting. Call it after changing state that was already used. */
 void rw_again(rw_ui *ui);
 
@@ -139,6 +176,9 @@ typedef enum rw_cursor {
   RW_CURSOR_FORBIDDEN
 } rw_cursor;
 void rw_set_cursor(rw_ui *ui, rw_cursor cursor);
+
+/* For fields: what is wrong with this one and should be shown now, or NULL. See rw_check. */
+const char *rw_take_error(rw_ui *ui, rw_id field);
 
 /* ---- Input methods: for components that edit text themselves ---- */
 
@@ -175,7 +215,9 @@ bool rw_popup_is_open(const rw_ui *ui, rw_id id);
 bool rw_popup_begin(rw_ui *ui, rw_id id, rw_rect anchor, int width);
 typedef struct rw_popup_opts {
   int width;
-  bool beside; /* next to `anchor` if there is space, and what is below can still be used */
+  bool beside;    /* next to `anchor` if there is space, and what is below can still be used */
+  int max_height; /* of the content, which scrolls then; 0 = up to the edge of the window */
+  rw_rect free;   /* what can still be used without `beside`, such as the menu bar it belongs to */
 } rw_popup_opts;
 bool rw_popup_begin_ex(rw_ui *ui, rw_id id, rw_rect anchor, rw_popup_opts opts);
 void rw_popup_end(rw_ui *ui);
@@ -189,20 +231,21 @@ void rw_draw_text(rw_ui *ui, int x, int y, rw_color color, const char *text, siz
 /* Single line within `max_w`, shortened with "...". Returns the width used. */
 int rw_draw_text_fit(rw_ui *ui, int x, int y, int max_w, rw_color color, const char *text,
                      size_t len);
-/* Word-wrapped text, `size` times the normal cell. Returns the height used. */
-int rw_draw_text_wrapped(rw_ui *ui, int x, int y, int max_w, int size, rw_color color,
-                         const char *text, size_t len);
+/* Word-wrapped text. Returns the height used. */
+int rw_draw_text_wrapped(rw_ui *ui, int x, int y, int max_w, rw_color color, const char *text,
+                         size_t len);
 void rw_draw_line(rw_ui *ui, int x0, int y0, int x1, int y1, int thickness, rw_color color);
 void rw_draw_icon(rw_ui *ui, int x, int y, const rw_icon *icon, rw_color color);
 void rw_draw_image(rw_ui *ui, rw_rect r, const rw_image *image);
-/* Part of an image, multiplied by a color; see rw_canvas_image_part. */
+/* Part of an image, multiplied by a color; see rw_canvas_image_part. The GPU keeps a copy: other
+ * pixels at the same address need another `version`. */
 void rw_draw_image_part(rw_ui *ui, rw_rect r, const rw_image *image, rw_rect src, rw_color tint);
 
 /* Shapes of any form, see path.h. The path is copied. */
 void rw_draw_fill(rw_ui *ui, const rw_path *path, rw_brush brush);
 void rw_draw_stroke(rw_ui *ui, const rw_path *path, rw_pen pen, rw_brush brush);
 
-/* Anything else: `paint` gets the canvas of the window, and `r` and a copy of `data` as given here.
+/* Anything else: `paint` gets a canvas, and `r` and a copy of `data` as given here.
  *
  *   static void paint_noise(rw_canvas *cv, rw_rect r, const void *data) { ... }
  *   rw_draw_custom(ui, r, paint_noise, &settings, sizeof(settings));
@@ -212,7 +255,11 @@ void rw_draw_stroke(rw_ui *ui, const rw_path *path, rw_pen pen, rw_brush brush);
  * it is only called again where the bytes of `data` or something nearby have changed. If they
  * contain a pointer, add a number that you count up whenever something behind it changes. Unused
  * bytes of a struct are compared as well, so start with memset. Do not call functions that take a
- * rw_ui from there. */
+ * rw_ui from there.
+ *
+ * What was drawn before is not always in the canvas: if the GPU paints the window, there is nothing
+ * in it at first, and the result is put above the rest. So do not read it, use an effect for that.
+ * Pixels that you write yourself need an alpha of 255, as those of RW_RGB have. */
 typedef void (*rw_paint_fn)(rw_canvas *cv, rw_rect r, const void *data);
 void rw_draw_custom(rw_ui *ui, rw_rect r, rw_paint_fn paint, const void *data, size_t size);
 
@@ -243,7 +290,8 @@ typedef struct rw_shader {
 typedef struct rw_effect { /* has to stay where it is, best make it static const */
   rw_effect_fn cpu;
   int reach; /* logical pixels */
-  /* Optional: run one after the other instead of `cpu`, if there is a GPU. */
+  /* Optional: run one after the other instead of `cpu`, if there is a GPU. Without them the CPU
+   * also paints everything below once more, which is slow if the effect is large. */
   rw_shader shaders[RW_EFFECT_SHADERS];
 } rw_effect;
 

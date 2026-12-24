@@ -1,9 +1,5 @@
-// Using RazorWings-UI from C++20: plain containers as state, designated initializers for options.
-#include <razorwings/razorwings.h>
-
-#include <algorithm>
-#include <string>
-#include <vector>
+// RazorWings-UI from C++20: the view is an object, and its members are the state.
+#include <razorwings/razorwings.hpp>
 
 RW_FONT(ui_font, "");
 
@@ -12,63 +8,47 @@ namespace {
 struct Task {
   int id;
   std::string text;
-  bool done;
+  bool done = false;
 };
 
-struct Model {
-  std::vector<Task> tasks{{1, "Try the gallery example", true}, {2, "Write my own view", false}};
-  int next_id = 3;
-  int filter = 0;
-  char draft[128] = "";
-};
+enum class Filter { all, open, done };
 
-void view(rw_ui *ui, void *user) {
-  auto &m = *static_cast<Model *>(user);
-  const auto open = std::count_if(m.tasks.begin(), m.tasks.end(), [](auto &t) { return !t.done; });
+class Todo {
+public:
+  void operator()(rw::Ui ui) {
+    ui.title("To-do");
+    ui.row([&] {
+      const bool enter =
+          ui.flex().input("##draft", draft_, {.placeholder = "What needs doing?"}).submitted();
+      if ((ui.button("Add", rw::Tone::accent) || enter) && !draft_.empty())
+        tasks_.push_back({next_id_++, std::exchange(draft_, {})});
+    });
+    ui.tabs({"All", "Open", "Done"}, filter_);
 
-  rw_title(ui, "To-do");
-  RW_ROW(ui) {
-    rw_flex(ui, 1);
-    rw_input_ex(ui, "##draft", m.draft, sizeof(m.draft), {.placeholder = "What needs doing?"});
-    const bool enter = rw_submitted(ui);
-    if ((rw_button_tone(ui, RW_TONE_ACCENT, "Add") || enter) && m.draft[0]) {
-      m.tasks.push_back({m.next_id++, m.draft, false});
-      m.draft[0] = '\0';
-    }
-  }
-
-  static const char *const filters[] = {"All", "Open", "Done"};
-  rw_tabs(ui, filters, 3, &m.filter);
-
-  RW_SCROLL(ui, "tasks") {
-    int remove = 0;
-    for (auto &t : m.tasks) {
-      if (m.filter != 0 && t.done != (m.filter == 2))
-        continue;
-      rw_push_id_int(ui, t.id);
-      RW_CARD(ui) {
-        RW_ROW(ui) {
-          rw_checkbox(ui, t.text.c_str(), &t.done);
-          rw_spacer(ui);
-          if (rw_icon_button(ui, "remove", &rw_icon_close))
-            remove = t.id;
-        }
+    ui.scroll("tasks", [&] {
+      std::optional<int> removed;
+      for (Task &t : ui.each(tasks_, &Task::id)) {
+        if (filter_ != Filter::all && t.done != (filter_ == Filter::done))
+          continue;
+        const auto card = ui.card();
+        const auto row = ui.row();
+        ui.checkbox(t.text, t.done);
+        ui.spacer();
+        if (ui.icon_button("remove", rw::icons::close))
+          removed = t.id;
       }
-      rw_pop_id(ui);
-    }
-    std::erase_if(m.tasks, [&](auto &t) { return t.id == remove; });
+      std::erase_if(tasks_, [&](const Task &t) { return t.id == removed; });
+    });
+    ui.text("{} open", std::ranges::count(tasks_, false, &Task::done));
   }
-  rw_textf(ui, "%d open", static_cast<int>(open));
-}
 
-Model model;
-const rw_app app = {.title = "To-do",
-                    .width = 420,
-                    .height = 480,
-                    .view = view,
-                    .user = &model,
-                    .font = &ui_font};
+private:
+  std::vector<Task> tasks_{{1, "Try the gallery example", true}, {2, "Write my own view"}};
+  int next_id_ = 3;
+  Filter filter_ = Filter::all;
+  std::string draft_;
+};
 
 } // namespace
 
-RW_MAIN(app)
+RW_APP({.title = "To-do", .width = 420, .height = 480, .font = {.data = &ui_font}}, Todo{})

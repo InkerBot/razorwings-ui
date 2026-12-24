@@ -10,5 +10,6 @@
 #include <razorwings/surface.h>
 #include <razorwings/ui.h>
 #include <razorwings/widgets.h>
+#include <razorwings/window.h>
 
 #endif /* RAZORWINGS_H */

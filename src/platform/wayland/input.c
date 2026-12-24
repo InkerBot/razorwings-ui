@@ -6,72 +6,70 @@
 
 /* ---- Pointer and touch ---- */
 
-static place place_of(const wayland *x, uint32_t surface) {
-  if (surface == x->surface)
-    return CONTENT;
-  if (surface != 0u && surface == x->bar)
-    return BAR;
-  for (int i = 0; i < 4; ++i) {
-    if (surface != 0u && surface == x->edges[i])
-      return EDGES;
-  }
-  return NOWHERE;
+static place place_of(const window *v, uint32_t surface) {
+  return !v || surface == 0u     ? NOWHERE
+         : surface == v->surface ? CONTENT
+         : surface == v->bar     ? BAR
+                                 : EDGES;
 }
 
 /* `surface` is where the pointer or finger is, and the origin of the position. */
-static void locate(wayland *x, uint32_t surface, int fixed_x, int fixed_y) {
-  if (surface == x->surface) {
-    x->pointer_x = fixed_to_pixels(x, fixed_x);
-    x->pointer_y = fixed_to_pixels(x, fixed_y);
+static void locate(wayland *x, const window *v, uint32_t surface, int fixed_x, int fixed_y) {
+  if (v && surface == v->surface) {
+    x->pointer_x = fixed_to_pixels(v, fixed_x);
+    x->pointer_y = fixed_to_pixels(v, fixed_y);
     return;
   }
   x->pointer_x = fixed_x >> 8;
   x->pointer_y = fixed_y >> 8;
-  rwi_frame_locate(x, surface, &x->pointer_x, &x->pointer_y);
+  if (v)
+    rwi_frame_locate(v, surface, &x->pointer_x, &x->pointer_y);
 }
 
 static void pointer_button(wayland *x, uint32_t serial, uint32_t code, bool down) {
   enum { LEFT = 0x110, RIGHT, MIDDLE };
-  rw_ui *ui = x->shell.ui;
+  window *v = x->pointed;
   int px = x->pointer_x, py = x->pointer_y;
   if (down)
     x->press_serial = serial;
+  if (!v)
+    return;
   if (x->over == CONTENT) {
     if (code >= LEFT && code <= MIDDLE)
-      (down ? rw_ui_button_down
-            : rw_ui_button_up)(ui, (rw_mouse_button)(RW_BUTTON_LEFT + (code - LEFT)), px, py);
+      (down ? rw_ui_button_down : rw_ui_button_up)(
+          v->shell.ui, (rw_mouse_button)(RW_BUTTON_LEFT + (code - LEFT)), px, py);
   } else if (x->over == BAR && code == LEFT) {
     if (down)
-      rwi_frame_press(x, serial);
+      rwi_frame_press(v, serial);
     else
-      rwi_frame_release(x);
-  } else if (x->over == BAR && code == RIGHT && down && x->can_menu) {
-    rwi_wl_send(&x->wl, x->toplevel, XDG_TOPLEVEL_SHOW_WINDOW_MENU, "uuuu", x->seat, serial, px,
+      rwi_frame_release(v);
+  } else if (x->over == BAR && code == RIGHT && down && v->can_menu) {
+    rwi_wl_send(&x->wl, v->toplevel, XDG_TOPLEVEL_SHOW_WINDOW_MENU, "uuuu", x->seat, serial, px,
                 py - BAR_H);
   } else if (x->over == EDGES && code == LEFT && down) {
-    rwi_wl_send(&x->wl, x->toplevel, XDG_TOPLEVEL_RESIZE, "uuu", x->seat, serial,
-                rwi_frame_edges_at(x, px, py));
+    rwi_wl_send(&x->wl, v->toplevel, XDG_TOPLEVEL_RESIZE, "uuu", x->seat, serial,
+                rwi_frame_edges_at(v, px, py));
   }
 }
 
 /* Everything the wheel or the touchpad did at once. */
 static void pointer_axes(wayland *x) {
   enum { WHEEL = 0, WHEEL_TILT = 3 };
-  rw_ui *ui = x->shell.ui;
+  const window *v = x->pointed;
   bool wheel = x->axis_source == WHEEL || x->axis_source == WHEEL_TILT;
   bool sideways = x->key_state &&
                   x->xkb.state_mod_name_is_active(x->key_state, "Shift", XKB_MODS_EFFECTIVE) > 0;
   for (int axis = 0; axis < 2 && x->over == CONTENT; ++axis) {
     float notches = (float)x->axis_notches[axis] / 120.0f;
-    int pixels = (int)(x->axis_distance[axis] * (float)x->scale / 120.0f);
+    int pixels = (int)(x->axis_distance[axis] * (float)v->scale / 120.0f);
     if (wheel && notches == 0.0f)
       notches = x->axis_distance[axis] / 10.0f; /* old compositors only tell the distance */
     if (wheel && notches != 0.0f)
-      (axis == 1 || sideways ? rw_ui_wheel_x : rw_ui_wheel)(ui, -notches);
+      (axis == 1 || sideways ? rw_ui_wheel_x : rw_ui_wheel)(v->shell.ui, -notches);
     else if (!wheel && pixels != 0)
-      (axis == 1 ? rw_ui_scroll_x : rw_ui_scroll)(ui, pixels);
+      (axis == 1 ? rw_ui_scroll_x : rw_ui_scroll)(v->shell.ui, pixels);
     if (!wheel) /* the rest counts next time */
-      x->axis_distance[axis] -= (float)pixels * 120.0f / (float)x->scale;
+      x->axis_distance[axis] -= (float)pixels * 120.0f / (float)v->scale;
     else
       x->axis_distance[axis] = 0.0f;
     x->axis_notches[axis] = 0;
@@ -80,20 +78,25 @@ static void pointer_axes(wayland *x) {
 }
 
 void rwi_pointer_leave(wayland *x) {
-  if (x->over == CONTENT)
-    rw_ui_pointer_leave(x->shell.ui);
-  x->bar_dirty = x->bar_dirty || x->over == BAR;
-  x->bar_hot = x->bar_down = NO_BUTTON;
+  window *v = x->pointed;
+  if (v && x->over == CONTENT)
+    rw_ui_pointer_leave(v->shell.ui);
+  if (v) {
+    v->bar_dirty = v->bar_dirty || x->over == BAR;
+    v->bar_hot = v->bar_down = NO_BUTTON;
+  }
   x->over = NOWHERE;
+  x->pointed = NULL;
 }
 
 static void pointer_moved(wayland *x) {
+  window *v = x->pointed;
   if (x->over == CONTENT) {
-    rw_ui_pointer_move(x->shell.ui, x->pointer_x, x->pointer_y);
+    rw_ui_pointer_move(v->shell.ui, x->pointer_x, x->pointer_y);
   } else if (x->over == BAR) {
-    button hot = rwi_frame_button_at(x, x->pointer_x, x->pointer_y);
-    x->bar_dirty = x->bar_dirty || hot != x->bar_hot;
-    x->bar_hot = hot;
+    button hot = rwi_frame_button_at(v, x->pointer_x, x->pointer_y);
+    v->bar_dirty = v->bar_dirty || hot != v->bar_hot;
+    v->bar_hot = hot;
   }
 }
 
@@ -106,9 +109,10 @@ void rwi_pointer_event(wayland *x) {
     x->over_surface = rwi_wl_uint(w);
     fx = rwi_wl_int(w);
     fy = rwi_wl_int(w);
-    x->over = place_of(x, x->over_surface);
+    x->pointed = rwi_window_of(x, x->over_surface);
+    x->over = place_of(x->pointed, x->over_surface);
     x->cursor = -1;
-    locate(x, x->over_surface, fx, fy);
+    locate(x, x->pointed, x->over_surface, fx, fy);
     pointer_moved(x);
     break;
   }
@@ -120,7 +124,7 @@ void rwi_pointer_event(wayland *x) {
     (void)rwi_wl_uint(w);
     fx = rwi_wl_int(w);
     fy = rwi_wl_int(w);
-    locate(x, x->over_surface, fx, fy);
+    locate(x, x->pointed, x->over_surface, fx, fy);
     pointer_moved(x);
     break;
   }
@@ -163,28 +167,31 @@ void rwi_touch_event(wayland *x) {
   rwi_wl *w = &x->wl;
   if (w->event == ON_TOUCH_DOWN) {
     uint32_t serial = rwi_wl_uint(w), surface;
+    window *v;
     int finger, fx, fy;
     (void)rwi_wl_uint(w);
     surface = rwi_wl_uint(w);
     finger = rwi_wl_int(w);
     fx = rwi_wl_int(w);
     fy = rwi_wl_int(w);
-    if (x->finger >= 0)
+    v = rwi_window_of(x, surface);
+    if (x->finger >= 0 || !v)
       return;
     x->press_serial = serial;
-    locate(x, surface, fx, fy);
-    if (place_of(x, surface) == CONTENT) {
+    locate(x, v, surface, fx, fy);
+    if (place_of(v, surface) == CONTENT) {
       x->finger = finger;
-      rwi_shell_touch_down(&x->shell, x->pointer_x, x->pointer_y, ui_scale(x), rwi_now_ms());
-    } else if (place_of(x, surface) == BAR) {
-      rwi_frame_press(x, serial);
-      rwi_frame_release(x);
+      x->touched = v;
+      rwi_shell_touch_down(&v->shell, x->pointer_x, x->pointer_y, ui_scale(v), rwi_now_ms());
+    } else if (place_of(v, surface) == BAR) {
+      rwi_frame_press(v, serial);
+      rwi_frame_release(v);
     }
   } else if (w->event == ON_TOUCH_UP) {
     (void)rwi_wl_uint(w);
     (void)rwi_wl_uint(w);
     if (rwi_wl_int(w) == x->finger) {
-      rwi_shell_touch_up(&x->shell, x->pointer_x, x->pointer_y);
+      rwi_shell_touch_up(&x->touched->shell, x->pointer_x, x->pointer_y);
       x->finger = -1;
     }
   } else if (w->event == ON_TOUCH_MOTION) {
@@ -194,11 +201,11 @@ void rwi_touch_event(wayland *x) {
     fx = rwi_wl_int(w);
     fy = rwi_wl_int(w);
     if (finger == x->finger) {
-      locate(x, x->surface, fx, fy);
-      rwi_shell_touch_move(&x->shell, x->pointer_x, x->pointer_y);
+      locate(x, x->touched, x->touched->surface, fx, fy);
+      rwi_shell_touch_move(&x->touched->shell, x->pointer_x, x->pointer_y);
     }
   } else if (w->event == ON_TOUCH_CANCEL && x->finger >= 0) {
-    rwi_shell_touch_cancel(&x->shell);
+    rwi_shell_touch_cancel(&x->touched->shell);
     x->finger = -1;
   }
 }
@@ -253,7 +260,8 @@ static unsigned active_mods(const wayland *x) {
 
 static void hold_key(wayland *x, uint32_t code) {
   int key = rwi_key_of_symbol(x->xkb.state_key_get_one_sym(x->key_state, code));
-  rwi_shell_key_down(&x->shell, code, key != RW_KEY_NONE ? key : key_in_other_layout(x, code));
+  rwi_shell_key_down(&rwi_focused(x)->shell, code,
+                     key != RW_KEY_NONE ? key : key_in_other_layout(x, code));
 }
 
 static void press_key(wayland *x, uint32_t code) {
@@ -275,7 +283,7 @@ static void press_key(wayland *x, uint32_t code) {
     case COMPOSE_COMPOSED:
       k->compose_state_get_utf8(x->compose, text, sizeof(text));
       k->compose_state_reset(x->compose);
-      rw_ui_text(x->shell.ui, text);
+      rw_ui_text(rwi_focused(x)->shell.ui, text);
       return;
     default:
       break;
@@ -285,9 +293,9 @@ static void press_key(wayland *x, uint32_t code) {
   if (key == RW_KEY_NONE && (mods & (RW_MOD_CTRL | RW_MOD_ALT)))
     key = key_in_other_layout(x, code);
   if (key != RW_KEY_NONE)
-    rw_ui_key(x->shell.ui, key, mods);
+    rw_ui_key(rwi_focused(x)->shell.ui, key, mods);
   if (text[0] && !(mods & (RW_MOD_CTRL | RW_MOD_ALT)))
-    rw_ui_text(x->shell.ui, text);
+    rw_ui_text(rwi_focused(x)->shell.ui, text);
 }
 
 void rwi_keyboard_repeat(wayland *x, uint64_t now) {
@@ -313,7 +321,9 @@ void rwi_keyboard_event(wayland *x) {
   case ON_KEYBOARD_ENTER:
   case ON_KEYBOARD_LEAVE:
     x->repeat_at = 0u;
-    rwi_shell_keys_up(&x->shell);
+    (void)rwi_wl_uint(w);
+    rwi_shell_keys_up(&rwi_focused(x)->shell);
+    x->focused = w->event == ON_KEYBOARD_ENTER ? rwi_window_of(x, rwi_wl_uint(w)) : NULL;
     if (x->compose)
       x->xkb.compose_state_reset(x->compose);
     break;
@@ -322,7 +332,7 @@ void rwi_keyboard_event(wayland *x) {
     (void)rwi_wl_uint(w);
     code = rwi_wl_uint(w) + 8u; /* from the numbers of the kernel to those of X11 */
     if (rwi_wl_uint(w) == 0u) {
-      rwi_shell_key_up(&x->shell, code);
+      rwi_shell_key_up(&rwi_focused(x)->shell, code);
       if (code == x->repeat_key)
         x->repeat_at = 0u;
     } else if (x->key_state) {
@@ -344,7 +354,7 @@ void rwi_keyboard_event(wayland *x) {
     locked = rwi_wl_uint(w);
     if (x->key_state) {
       x->xkb.state_update_mask(x->key_state, depressed, latched, locked, 0u, 0u, rwi_wl_uint(w));
-      rw_ui_mods(x->shell.ui, active_mods(x));
+      rw_ui_mods(rwi_focused(x)->shell.ui, active_mods(x));
     }
     break;
   }
